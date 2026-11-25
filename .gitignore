@@ -52,3 +52,7 @@ Thumbs.db
 *.sln
 *.sw?
 *~
+
+# Agent skills (local)
+.agents/skills/
+skills-lock.json
