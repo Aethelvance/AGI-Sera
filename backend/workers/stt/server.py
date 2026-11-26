@@ -4,10 +4,14 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 import ctypes
+from difflib import SequenceMatcher
 import json
 import os
 from pathlib import Path
+import re
+import statistics
 import time
+import unicodedata
 
 import numpy as np
 
@@ -30,10 +34,11 @@ def _preload_cuda_libs() -> None:
 
 _preload_cuda_libs()
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, StreamingResponse
 from faster_whisper import WhisperModel
 from faster_whisper.vad import get_vad_model
+import subprocess
 import uvicorn
 
 STT_HOST = os.getenv("STT_HOST", "127.0.0.1")
@@ -123,6 +128,461 @@ class STTEngine:
     async def transcribe(self, audio_f32: np.ndarray, is_final: bool) -> str:
         async with self._transcribe_lock:
             return await asyncio.to_thread(self.transcribe_sync, audio_f32, is_final)
+
+    def _align_window_sync(self, audio_f32: np.ndarray, offset_s: float, language: str | None) -> tuple[list[dict], str]:
+        if not self.ready or self.model is None or audio_f32.size < int(SAMPLE_RATE * 0.4):
+            return [], ""
+        segments, info = self.model.transcribe(
+            audio_f32,
+            language=language or None,
+            beam_size=1,
+            best_of=1,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            word_timestamps=True,
+            vad_filter=True,
+            no_speech_threshold=0.65,
+        )
+        words: list[dict] = []
+        for seg in segments:
+            if not seg.words:
+                txt = (seg.text or "").strip()
+                if txt:
+                    words.append(
+                        {
+                            "text": txt,
+                            "start_ms": max(0, int((offset_s + seg.start) * 1000)),
+                            "end_ms": max(0, int((offset_s + seg.end) * 1000)),
+                        }
+                    )
+                continue
+            for w in seg.words:
+                txt = (w.word or "").strip()
+                if not txt:
+                    continue
+                s_ms = max(0, int((offset_s + w.start) * 1000))
+                e_ms = max(s_ms + 80, int((offset_s + w.end) * 1000))
+                words.append({"text": txt, "start_ms": s_ms, "end_ms": e_ms})
+        detected_lang = getattr(info, "language", "") or ""
+        return words, detected_lang
+
+    async def _decode_audio_16k(self, audio_path: str) -> tuple[np.ndarray, int]:
+        path = Path(audio_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"audio file not found: {audio_path}")
+
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(path),
+                "-f",
+                "f32le",
+                "-acodec",
+                "pcm_f32le",
+                "-ac",
+                "1",
+                "-ar",
+                str(SAMPLE_RATE),
+                "pipe:1",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        full_audio = np.frombuffer(proc.stdout, dtype=np.float32)
+        duration_ms = int((full_audio.size / SAMPLE_RATE) * 1000)
+        return full_audio, duration_ms
+
+    async def calibrate_lrc(
+        self,
+        audio_path: str,
+        lrc_lines: list[dict],
+        language: str | None = None,
+    ) -> dict:
+        """Fast 2-3 window GPU anchor check (~1.5-2.5s) to detect constant YouTube intro offsets vs remix drift."""
+        full_audio, duration_ms = await self._decode_audio_16k(audio_path)
+        if full_audio.size < SAMPLE_RATE * 5 or not lrc_lines:
+            return {"status": "needs_full_align", "reason": "short_audio_or_empty_lrc", "duration_ms": duration_ms}
+
+        # Flatten LRC words with their nominal timestamps
+        lrc_words: list[dict] = []
+        for ln in lrc_lines:
+            syls = ln.get("syllables") or []
+            if syls:
+                for sy in syls:
+                    tok = _norm_lyric_token(str(sy.get("text") or ""))
+                    if len(tok) >= 2:
+                        lrc_words.append({"norm": tok, "ms": int(sy.get("start_ms") or ln.get("start_ms") or 0)})
+            else:
+                parts = str(ln.get("text") or "").split()
+                s_ms = int(ln.get("start_ms") or 0)
+                e_ms = max(s_ms + 300, int(ln.get("end_ms") or s_ms + 2500))
+                for idx, part in enumerate(parts):
+                    tok = _norm_lyric_token(part)
+                    if len(tok) >= 2:
+                        frac = idx / float(max(1, len(parts)))
+                        lrc_words.append({"norm": tok, "ms": int(s_ms + frac * (e_ms - s_ms))})
+
+        if len(lrc_words) < 8:
+            return {"status": "needs_full_align", "reason": "too_few_lrc_words", "duration_ms": duration_ms}
+
+        dur_s = full_audio.size / float(SAMPLE_RATE)
+        # Window 1: first 48s (catches up to ~35s cinematic YouTube intros)
+        # Window 2: 24s span around 42% of song (verifies constant offset vs drift/remix)
+        windows: list[tuple[float, float]] = [(0.0, min(dur_s, 48.0))]
+        if dur_s > 80.0:
+            mid_start = max(48.0, dur_s * 0.40)
+            windows.append((mid_start, min(dur_s, mid_start + 26.0)))
+        if dur_s > 140.0:
+            late_start = max(mid_start + 26.0, dur_s * 0.70) if dur_s > 80.0 else 60.0
+            if late_start + 12.0 < dur_s:
+                windows.append((late_start, min(dur_s, late_start + 24.0)))
+
+        window_offsets: list[list[int]] = []
+        all_offsets: list[int] = []
+        detected_lang = language or ""
+
+        for w_start_s, w_end_s in windows:
+            s_idx = int(w_start_s * SAMPLE_RATE)
+            e_idx = int(w_end_s * SAMPLE_RATE)
+            chunk = full_audio[s_idx:e_idx]
+            async with self._transcribe_lock:
+                w_words, w_lang = await asyncio.to_thread(
+                    self._align_window_sync, chunk, w_start_s, detected_lang or None
+                )
+            if not detected_lang and w_lang:
+                detected_lang = w_lang
+            await asyncio.sleep(0.025)
+
+            w_norm = [
+                {"norm": _norm_lyric_token(w["text"]), "ms": w["start_ms"]}
+                for w in w_words
+                if len(_norm_lyric_token(w["text"])) >= 2
+            ]
+            hits = _match_bigram_offsets(w_norm, lrc_words)
+            if hits:
+                window_offsets.append(hits)
+                all_offsets.extend(hits)
+
+        if len(all_offsets) < 4:
+            return {
+                "status": "needs_full_align",
+                "reason": f"insufficient_anchor_matches ({len(all_offsets)})",
+                "duration_ms": duration_ms,
+                "language": detected_lang,
+            }
+
+        # Consensus clustering in 650ms buckets to find dominant global offset
+        best_center = 0
+        best_cluster: list[int] = []
+        for candidate in all_offsets:
+            cluster = [o for o in all_offsets if abs(o - candidate) <= 850]
+            if len(cluster) > len(best_cluster):
+                best_cluster = cluster
+                best_center = int(round(statistics.median(cluster)))
+
+        inlier_ratio = len(best_cluster) / float(len(all_offsets))
+        spread_ms = int(statistics.median([abs(o - best_center) for o in best_cluster])) if best_cluster else 9999
+
+        # Check agreement across distinct time windows (guards against mid-song remix cuts or extra bridges!)
+        window_medians: list[int] = []
+        for w_hits in window_offsets:
+            w_inliers = [o for o in w_hits if abs(o - best_center) <= 1800]
+            if len(w_inliers) >= 2:
+                window_medians.append(int(round(statistics.median(w_inliers))))
+            elif len(w_hits) >= 4:
+                # Another window had strong vocal matches but at a totally different offset -> drift/remix!
+                alt_med = int(round(statistics.median(w_hits)))
+                if abs(alt_med - best_center) > 2200:
+                    return {
+                        "status": "needs_full_align",
+                        "reason": f"window_drift ({best_center}ms vs {alt_med}ms)",
+                        "duration_ms": duration_ms,
+                        "language": detected_lang,
+                    }
+
+        if len(window_medians) >= 2 and (max(window_medians) - min(window_medians)) > 1650:
+            return {
+                "status": "needs_full_align",
+                "reason": f"offset_drift_across_song ({min(window_medians)}..{max(window_medians)}ms)",
+                "duration_ms": duration_ms,
+                "language": detected_lang,
+            }
+
+        if len(best_cluster) >= 4 and inlier_ratio >= 0.38 and spread_ms <= 600:
+            return {
+                "status": "calibrated",
+                "offset_ms": best_center,
+                "matched": len(best_cluster),
+                "total_hits": len(all_offsets),
+                "spread_ms": spread_ms,
+                "duration_ms": duration_ms,
+                "language": detected_lang,
+            }
+
+        return {
+            "status": "needs_full_align",
+            "reason": f"low_consensus (matched={len(best_cluster)}/{len(all_offsets)}, spread={spread_ms}ms)",
+            "duration_ms": duration_ms,
+            "language": detected_lang,
+        }
+
+    async def align_song(self, audio_path: str, plain_lyrics: str = "", language: str | None = None) -> dict:
+        final_doc: dict | None = None
+        async for chunk_event in self.align_song_stream(audio_path, plain_lyrics=plain_lyrics, language=language):
+            final_doc = chunk_event["lyrics"]
+        return final_doc or {"sync_type": "Word", "language": language or "", "offset_ms": 0, "duration_ms": 0, "lines": []}
+
+    async def align_song_stream(self, audio_path: str, plain_lyrics: str = "", language: str | None = None):
+        """Yields incremental karaoke documents after every 30-second GPU window (yielding lock between windows)."""
+        full_audio, duration_ms = await self._decode_audio_16k(audio_path)
+        if full_audio.size < SAMPLE_RATE:
+            yield {
+                "partial": False,
+                "progress": 100,
+                "lyrics": {"sync_type": "Word", "language": "", "offset_ms": 0, "duration_ms": duration_ms, "lines": []},
+            }
+            return
+
+        # Process in 30-second windows, yielding the transcribe lock between windows
+        # so live microphone speech always gets immediate GPU priority without freezing.
+        window_samples = SAMPLE_RATE * 30
+        all_words: list[dict] = []
+        detected_lang = language or ""
+        total_windows = max(1, (full_audio.size + window_samples - 1) // window_samples)
+
+        for win_idx, start_idx in enumerate(range(0, full_audio.size, window_samples)):
+            chunk = full_audio[start_idx : start_idx + window_samples]
+            offset_s = start_idx / float(SAMPLE_RATE)
+            async with self._transcribe_lock:
+                win_words, win_lang = await asyncio.to_thread(
+                    self._align_window_sync, chunk, offset_s, detected_lang or None
+                )
+            all_words.extend(win_words)
+            if not detected_lang and win_lang:
+                detected_lang = win_lang
+            await asyncio.sleep(0.025)
+
+            is_last = win_idx + 1 >= total_windows
+            progress = 100 if is_last else min(95, int(((win_idx + 1) / float(total_windows)) * 100))
+            lines = _build_karaoke_lines(all_words, plain_lyrics, partial=not is_last)
+            if lines or is_last:
+                yield {
+                    "partial": not is_last,
+                    "progress": progress,
+                    "lyrics": {
+                        "sync_type": "Word",
+                        "language": detected_lang,
+                        "offset_ms": 0,
+                        "duration_ms": duration_ms,
+                        "lines": lines,
+                    },
+                }
+
+
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _norm_lyric_token(raw: str) -> str:
+    s = unicodedata.normalize("NFD", (raw or "").lower().strip())
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return _NON_ALNUM_RE.sub("", s)
+
+
+def _tokens_similar(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 4 and len(b) >= 4 and (a.startswith(b[:4]) or b.startswith(a[:4])):
+        return SequenceMatcher(None, a, b).ratio() >= 0.76
+    return SequenceMatcher(None, a, b).ratio() >= 0.84
+
+
+def _match_bigram_offsets(w_norm: list[dict], lrc_words: list[dict]) -> list[int]:
+    """Match 2-word sequences between Whisper window words and LRC words within plausible intro/outro offsets."""
+    if len(w_norm) < 2 or len(lrc_words) < 2:
+        return []
+    offsets: list[int] = []
+    n_lrc = len(lrc_words)
+    for i in range(len(w_norm) - 1):
+        wa, wb = w_norm[i]["norm"], w_norm[i + 1]["norm"]
+        w_ms = w_norm[i]["ms"]
+        if len(wa) + len(wb) < 5:
+            continue
+        best_j = -1
+        best_abs = 999999
+        for j in range(n_lrc - 1):
+            delta = w_ms - lrc_words[j]["ms"]
+            if delta < -35000 or delta > 48000:
+                continue
+            if _tokens_similar(wa, lrc_words[j]["norm"]) and _tokens_similar(wb, lrc_words[j + 1]["norm"]):
+                if abs(delta) < best_abs:
+                    best_abs = abs(delta)
+                    best_j = j
+        if best_j >= 0:
+            offsets.append(w_ms - lrc_words[best_j]["ms"])
+    return offsets
+
+
+def _align_plain_lyrics_monotone(words: list[dict], plain_clean: list[str], partial: bool) -> list[dict] | None:
+    """Align official lyric lines monotonically onto real Whisper word timestamps via anchor matching."""
+    w_norms = [_norm_lyric_token(w["text"]) for w in words]
+    # Flatten official lyric lines into word entries
+    lyric_tokens: list[tuple[int, int, str, str]] = []  # (line_idx, word_idx, display, norm)
+    for l_idx, ln in enumerate(plain_clean):
+        for w_idx, tok in enumerate(ln.split()):
+            lyric_tokens.append((l_idx, w_idx, tok, _norm_lyric_token(tok)))
+
+    if len(lyric_tokens) < 4 or len(words) < 4:
+        return None
+
+    l_norms = [t[3] for t in lyric_tokens]
+    matcher = SequenceMatcher(None, l_norms, w_norms, autojunk=False)
+    anchors: list[tuple[int, int]] = []  # (lyric_word_idx, whisper_word_idx)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                if l_norms[i1 + k]:
+                    anchors.append((i1 + k, j1 + k))
+        elif tag == "replace" and (i2 - i1) <= 10 and (j2 - j1) <= 10:
+            # Fuzzy rescue for minor Whisper spelling mismatches ("qlona" vs "clona", accents, contractions)
+            cur_j = j1
+            for ii in range(i1, i2):
+                if not l_norms[ii]:
+                    continue
+                for jj in range(cur_j, min(j2, cur_j + 4)):
+                    if _tokens_similar(l_norms[ii], w_norms[jj]):
+                        anchors.append((ii, jj))
+                        cur_j = jj + 1
+                        break
+
+    # Require reasonable agreement against Whisper; if plain_lyrics belongs to a different song, fall back to pure Whisper!
+    min_anchors = 4 if partial else max(6, int(len(lyric_tokens) * 0.18))
+    if len(anchors) < min_anchors:
+        return None
+
+    # Build lookup of anchored timestamps for lyric word indices
+    anchor_map: dict[int, tuple[int, int]] = {}
+    for li, wi in anchors:
+        anchor_map[li] = (words[wi]["start_ms"], words[wi]["end_ms"])
+    sorted_anchor_keys = sorted(anchor_map.keys())
+    max_line_idx = lyric_tokens[sorted_anchor_keys[-1]][0] if partial else len(plain_clean) - 1
+
+    # Interpolate unanchored words tightly between nearest surrounding anchors
+    word_times: list[tuple[int, int]] = []
+    a_ptr = 0
+    for idx in range(len(lyric_tokens)):
+        if idx in anchor_map:
+            word_times.append(anchor_map[idx])
+            while a_ptr < len(sorted_anchor_keys) and sorted_anchor_keys[a_ptr] <= idx:
+                a_ptr += 1
+            continue
+
+        prev_k = sorted_anchor_keys[a_ptr - 1] if a_ptr > 0 else -1
+        next_k = sorted_anchor_keys[a_ptr] if a_ptr < len(sorted_anchor_keys) else -1
+
+        if prev_k >= 0 and next_k >= 0:
+            p_end = anchor_map[prev_k][1]
+            n_start = anchor_map[next_k][0]
+            gap_words = max(1, next_k - prev_k - 1)
+            step_idx = idx - prev_k - 1
+            # Clamp huge instrumental gaps so unanchored tail words stay near their neighboring vocals
+            if n_start - p_end > gap_words * 1200 + 2500:
+                if step_idx < gap_words / 2:
+                    s_ms = p_end + step_idx * 340
+                else:
+                    s_ms = max(p_end, n_start - (gap_words - step_idx) * 340)
+                e_ms = s_ms + 300
+            else:
+                span = max(gap_words * 110, n_start - p_end)
+                w_dur = span / float(gap_words)
+                s_ms = int(p_end + step_idx * w_dur)
+                e_ms = max(s_ms + 75, int(s_ms + w_dur * 0.92))
+            word_times.append((max(0, s_ms), max(s_ms + 75, e_ms)))
+        elif next_k >= 0:
+            dist = next_k - idx
+            s_ms = max(0, anchor_map[next_k][0] - dist * 320)
+            word_times.append((s_ms, s_ms + 280))
+        else:
+            dist = idx - prev_k
+            s_ms = anchor_map[prev_k][1] + (dist - 1) * 320
+            word_times.append((s_ms, s_ms + 280))
+
+    # Re-assemble official lines cleanly with word-level timings
+    lines: list[dict] = []
+    cursor = 0
+    for l_idx, ln in enumerate(plain_clean):
+        toks = ln.split()
+        if not toks:
+            continue
+        if l_idx > max_line_idx:
+            break
+        syls = []
+        for tok in toks:
+            s_ms, e_ms = word_times[cursor]
+            cursor += 1
+            syls.append({"text": tok, "start_ms": s_ms, "end_ms": e_ms, "is_part_of_word": False})
+        line_start = syls[0]["start_ms"]
+        line_end = max(line_start + 350, syls[-1]["end_ms"])
+        lines.append({"text": ln, "start_ms": line_start, "end_ms": line_end, "syllables": syls})
+
+    return lines if len(lines) >= 2 else None
+
+
+def _build_karaoke_lines(words: list[dict], plain_lyrics: str, partial: bool = False) -> list[dict]:
+    """Group Whisper word timestamps into crisp 4-7 word karaoke lines (or align official plain lyrics monotonically)."""
+    if not words:
+        return []
+
+    plain_clean = [
+        ln.strip()
+        for ln in (plain_lyrics or "").splitlines()
+        if ln.strip() and not ln.strip().startswith("[")
+    ]
+    if plain_clean and len(words) >= 6:
+        aligned = _align_plain_lyrics_monotone(words, plain_clean, partial=partial)
+        if aligned:
+            return aligned
+
+    # Pure Whisper word-timestamp grouping: split on natural pauses (>650ms), punctuation, or 7-word max
+    lines = []
+    cur: list[dict] = []
+    for w in words:
+        if cur:
+            gap = w["start_ms"] - cur[-1]["end_ms"]
+            prev_txt = cur[-1]["text"]
+            ends_punct = prev_txt.endswith((".", "!", "?", ";", ","))
+            if gap > 650 or len(cur) >= 7 or (ends_punct and len(cur) >= 4):
+                lines.append(_pack_line(cur))
+                cur = []
+        cur.append(w)
+    if cur:
+        lines.append(_pack_line(cur))
+    return lines
+
+
+def _pack_line(tokens: list[dict]) -> dict:
+    syls = [
+        {
+            "text": t["text"],
+            "start_ms": t["start_ms"],
+            "end_ms": t["end_ms"],
+            "is_part_of_word": False,
+        }
+        for t in tokens
+    ]
+    return {
+        "text": " ".join(t["text"] for t in tokens),
+        "start_ms": tokens[0]["start_ms"],
+        "end_ms": tokens[-1]["end_ms"],
+        "syllables": syls,
+    }
 
 
 engine = STTEngine()
@@ -367,6 +827,102 @@ async def ws_transcribe(ws: WebSocket):
         pass
     except Exception as exc:
         print(f"[stt-worker] ws session ended: {exc}")
+
+
+@app.post("/api/v1/stt/calibrate-lrc")
+async def calibrate_lrc_endpoint(request: Request) -> JSONResponse:
+    if not engine.ready:
+        return JSONResponse({"error": "stt model not ready"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid json"}, status_code=400)
+
+    audio_path = str(body.get("audioPath") or "").strip()
+    lrc_lines = body.get("lines") or []
+    language = str(body.get("language") or "").strip() or None
+    if not audio_path or not isinstance(lrc_lines, list):
+        return JSONResponse({"error": "audioPath and lines are required"}, status_code=400)
+
+    try:
+        started = time.monotonic()
+        result = await engine.calibrate_lrc(audio_path, lrc_lines=lrc_lines, language=language)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(
+            f"[stt-worker] calibrate-lrc song={Path(audio_path).name} status={result.get('status')} "
+            f"offset={result.get('offset_ms', 0)}ms reason={result.get('reason', 'ok')} elapsed={elapsed_ms}ms"
+        )
+        return JSONResponse(result)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception as exc:
+        print(f"[stt-worker] calibrate-lrc error: {exc}")
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+@app.post("/api/v1/stt/align-song-stream")
+async def align_song_stream_endpoint(request: Request):
+    if not engine.ready:
+        return JSONResponse({"error": "stt model not ready"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid json"}, status_code=400)
+
+    audio_path = str(body.get("audioPath") or "").strip()
+    plain_lyrics = str(body.get("plainLyrics") or "").strip()
+    language = str(body.get("language") or "").strip() or None
+    if not audio_path:
+        return JSONResponse({"error": "audioPath is required"}, status_code=400)
+    if not Path(audio_path).is_file():
+        return JSONResponse({"error": f"audio file not found: {audio_path}"}, status_code=404)
+
+    async def ndjson_gen():
+        started = time.monotonic()
+        final_lines = 0
+        try:
+            async for event in engine.align_song_stream(audio_path, plain_lyrics=plain_lyrics, language=language):
+                final_lines = len(event.get("lyrics", {}).get("lines", []))
+                yield (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            print(
+                f"[stt-worker] aligned-stream song={Path(audio_path).name} lines={final_lines} elapsed={elapsed_ms}ms"
+            )
+        except Exception as exc:
+            print(f"[stt-worker] align-song-stream error: {exc}")
+            yield (json.dumps({"error": str(exc)}) + "\n").encode("utf-8")
+
+    return StreamingResponse(ndjson_gen(), media_type="application/x-ndjson")
+
+
+@app.post("/api/v1/stt/align-song")
+async def align_song_endpoint(request: Request) -> JSONResponse:
+    if not engine.ready:
+        return JSONResponse({"error": "stt model not ready"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid json"}, status_code=400)
+
+    audio_path = str(body.get("audioPath") or "").strip()
+    plain_lyrics = str(body.get("plainLyrics") or "").strip()
+    language = str(body.get("language") or "").strip() or None
+    if not audio_path:
+        return JSONResponse({"error": "audioPath is required"}, status_code=400)
+
+    try:
+        started = time.monotonic()
+        result = await engine.align_song(audio_path, plain_lyrics=plain_lyrics, language=language)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(
+            f"[stt-worker] aligned song={Path(audio_path).name} lines={len(result.get('lines', []))} lang={result.get('language')} elapsed={elapsed_ms}ms"
+        )
+        return JSONResponse(result)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception as exc:
+        print(f"[stt-worker] align-song error: {exc}")
+        return JSONResponse({"error": str(exc)}, status_code=500)
 
 
 if __name__ == "__main__":

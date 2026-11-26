@@ -29,6 +29,8 @@ interface VoiceStoreState {
   liveTranscript: string
   lastVerdict: TurnVerdictEvent | null
   errorMessage: string | null
+  musicModePaused: boolean
+  setMusicModePaused: (paused: boolean) => void
   toggleMic: () => Promise<void>
   startMic: () => Promise<void>
   stopMic: () => void
@@ -42,8 +44,20 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
   liveTranscript: '',
   lastVerdict: null,
   errorMessage: null,
+  musicModePaused: false,
+
+  setMusicModePaused: (paused) => {
+    set({ musicModePaused: paused })
+    if (paused && (get().micStatus === 'active' || get().micStatus === 'requesting')) {
+      // Release hardware microphone cleanly so Music Mode's noiseSuppression=false clap detector owns it
+      get().stopMic()
+    }
+  },
 
   startMic: async () => {
+    if (get().musicModePaused) {
+      set({ musicModePaused: false })
+    }
     const current = get().micStatus
     if (current === 'active' || current === 'requesting') return
 
@@ -66,12 +80,20 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
           set({ wsConnected: false, isHearingSpeech: false })
         },
         onSpeechStart: () => {
+          const av = useAvatarStore.getState()
+          const seraSpeaking = av.mode === 'speaking' || av.stream.status === 'playing'
+          if (seraSpeaking) return
           set({ isHearingSpeech: true, waitingMore: false })
         },
         onPartial: (text) => {
           set({ liveTranscript: text, isHearingSpeech: true })
         },
         onVerdict: (verdict) => {
+          if (verdict.action === 'ignore' && verdict.reason === 'assistant_echo_overlap') {
+            // Silently swallow filtered speaker echo without flashing UI or replacing the chip
+            set({ isHearingSpeech: false, liveTranscript: '', waitingMore: false })
+            return
+          }
           set({ lastVerdict: verdict, isHearingSpeech: false })
 
           if (verdict.action === 'wait_more') {
@@ -85,6 +107,9 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
             return
           }
 
+          if (get().musicModePaused) {
+            return
+          }
           const prompt = verdict.transcript.trim()
           set({ liveTranscript: '', waitingMore: false })
           if (!prompt) return

@@ -1,12 +1,15 @@
 import type {
+  ClientActionEvent,
   ConversationMessage,
   ConversationPort,
   ConversationStreamHandlers,
+  GameOverPayload,
+  LiveGameContext,
   ProactiveTrigger,
 } from '../../domain/ConversationPort'
 
 interface RawStreamEvent {
-  type: 'thinking' | 'sentence' | 'audio' | 'done' | 'error'
+  type: 'thinking' | 'action' | 'sentence' | 'audio' | 'done' | 'error'
   index?: number
   chunkIndex?: number
   isSentenceStart?: boolean
@@ -16,6 +19,7 @@ interface RawStreamEvent {
   synthMs?: number
   voiceId?: string
   fullText?: string
+  action?: ClientActionEvent
   error?: string
 }
 
@@ -41,6 +45,10 @@ export class SseConversationAdapter implements ConversationPort {
     handlers: ConversationStreamHandlers,
     signal?: AbortSignal,
     proactiveTrigger?: ProactiveTrigger,
+    gameResult?: GameOverPayload,
+    gameState?: LiveGameContext,
+    knownPlayerName?: string,
+    lyricsReadyTitle?: string,
   ): Promise<void> {
     const response = await fetch(this.askEndpoint, {
       method: 'POST',
@@ -52,6 +60,10 @@ export class SseConversationAdapter implements ConversationPort {
         prompt,
         history,
         ...(proactiveTrigger ? { proactiveTrigger } : {}),
+        ...(gameResult ? { gameResult } : {}),
+        ...(gameState ? { gameState } : {}),
+        ...(knownPlayerName ? { knownPlayerName } : {}),
+        ...(lyricsReadyTitle ? { lyricsReadyTitle } : {}),
       }),
       signal,
     })
@@ -108,6 +120,11 @@ export class SseConversationAdapter implements ConversationPort {
     switch (event.type) {
       case 'thinking':
         handlers.onThinking?.()
+        break
+      case 'action':
+        if (event.action && typeof event.action.type === 'string') {
+          handlers.onAction?.(event.action)
+        }
         break
       case 'sentence':
         if (typeof event.text === 'string') {

@@ -12,6 +12,8 @@ import (
 
 	"agi-sera/backend/internal/conversation/application"
 	"agi-sera/backend/internal/conversation/domain"
+	lbapp "agi-sera/backend/internal/leaderboard/application"
+	musicapp "agi-sera/backend/internal/music/application"
 	perceptionapp "agi-sera/backend/internal/perception/application"
 	turnapp "agi-sera/backend/internal/turngate/application"
 )
@@ -21,6 +23,8 @@ type Handler struct {
 	tts           domain.SpeechSynthesizerPort
 	visionUseCase *perceptionapp.ObserveVisionUseCase
 	turnGate      *turnapp.EvaluateTurnUseCase
+	leaderboard   *lbapp.ManageLeaderboardUseCase
+	music         *musicapp.ManageMusicUseCase
 	sttURL        string
 	jevConfigured bool
 	corsOrigin    string
@@ -33,6 +37,8 @@ func NewHandler(
 	tts domain.SpeechSynthesizerPort,
 	visionUseCase *perceptionapp.ObserveVisionUseCase,
 	turnGate *turnapp.EvaluateTurnUseCase,
+	leaderboard *lbapp.ManageLeaderboardUseCase,
+	music *musicapp.ManageMusicUseCase,
 	sttURL string,
 	jevConfigured bool,
 	corsOrigin, modelName, voiceName string,
@@ -42,6 +48,8 @@ func NewHandler(
 		tts:           tts,
 		visionUseCase: visionUseCase,
 		turnGate:      turnGate,
+		leaderboard:   leaderboard,
+		music:         music,
 		sttURL:        strings.TrimRight(sttURL, "/"),
 		jevConfigured: jevConfigured,
 		corsOrigin:    corsOrigin,
@@ -58,6 +66,16 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/vision/state", h.handleVisionState)
 	mux.HandleFunc("POST /api/v1/vision/analyze", h.handleVisionAnalyze)
 	mux.HandleFunc("POST /api/v1/vision/reset", h.handleVisionReset)
+	mux.HandleFunc("GET /api/v1/game/leaderboard", h.handleGetLeaderboard)
+	mux.HandleFunc("POST /api/v1/game/score", h.handleRecordScore)
+	mux.HandleFunc("GET /api/v1/music/library", h.handleMusicLibrary)
+	mux.HandleFunc("POST /api/v1/music/play", h.handleMusicPlay)
+	mux.HandleFunc("GET /api/v1/music/jobs/{id}", h.handleMusicJob)
+	mux.HandleFunc("GET /api/v1/music/stream/{id}", h.handleMusicStream)
+	mux.HandleFunc("GET /api/v1/music/lyrics/{id}", h.handleMusicLyrics)
+	mux.HandleFunc("GET /api/v1/music/lyrics-status/{id}", h.handleMusicLyricsStatus)
+	mux.HandleFunc("POST /api/v1/music/tracks/{id}/base", h.handleMusicSetBase)
+	mux.HandleFunc("DELETE /api/v1/music/tracks/{id}", h.handleMusicDelete)
 	mux.HandleFunc("GET /api/v1/voice/ws", h.handleVoiceWS)
 	return h.withCORS(mux)
 }
@@ -65,7 +83,7 @@ func (h *Handler) Routes() http.Handler {
 func (h *Handler) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", h.corsOrigin)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -190,6 +208,74 @@ type askRequest struct {
 	Prompt           string                  `json:"prompt"`
 	History          []domain.HistoryMessage `json:"history"`
 	ProactiveTrigger string                  `json:"proactiveTrigger"`
+	KnownPlayerName  string                  `json:"knownPlayerName,omitempty"`
+	LyricsReadyTitle string                  `json:"lyricsReadyTitle,omitempty"`
+	GameResult       *domain.GameOverContext `json:"gameResult,omitempty"`
+	GameState        *domain.LiveGameState   `json:"gameState,omitempty"`
+}
+
+type recordScoreRequest struct {
+	GameID         string `json:"gameId"`
+	PlayerName     string `json:"playerName"`
+	Score          int    `json:"score"`
+	Wave           int    `json:"wave"`
+	ShipsDestroyed int    `json:"shipsDestroyed"`
+}
+
+func (h *Handler) handleGetLeaderboard(w http.ResponseWriter, r *http.Request) {
+	gameID := strings.TrimSpace(r.URL.Query().Get("gameId"))
+	if gameID == "" {
+		gameID = "space_shooter"
+	}
+	if h.leaderboard == nil {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"gameId":  gameID,
+			"entries": []any{},
+			"byGame":  map[string]any{"space_shooter": []any{}, "neon_pong": []any{}, "tank_1990": []any{}},
+		})
+		return
+	}
+	byGame, err := h.leaderboard.GetAllByGame(r.Context(), 10)
+	if err != nil {
+		http.Error(w, "leaderboard unavailable", http.StatusInternalServerError)
+		return
+	}
+	entries := byGame[gameID]
+	if entries == nil {
+		entries = byGame["space_shooter"]
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"gameId":  gameID,
+		"entries": entries,
+		"byGame":  byGame,
+	})
+}
+
+func (h *Handler) handleRecordScore(w http.ResponseWriter, r *http.Request) {
+	if h.leaderboard == nil {
+		http.Error(w, "leaderboard unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var body recordScoreRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON payload", http.StatusBadRequest)
+		return
+	}
+	res, err := h.leaderboard.RecordScore(r.Context(), lbapp.RecordScoreInput{
+		GameID:         body.GameID,
+		PlayerName:     body.PlayerName,
+		Score:          body.Score,
+		Wave:           body.Wave,
+		ShipsDestroyed: body.ShipsDestroyed,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(res)
 }
 
 func (h *Handler) handleAsk(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +315,10 @@ func (h *Handler) handleAsk(w http.ResponseWriter, r *http.Request) {
 		Prompt:           body.Prompt,
 		History:          body.History,
 		ProactiveTrigger: body.ProactiveTrigger,
+		KnownPlayerName:  body.KnownPlayerName,
+		LyricsReadyTitle: body.LyricsReadyTitle,
+		GameResult:       body.GameResult,
+		GameState:        body.GameState,
 	}, writeEvent)
 
 	if err != nil && r.Context().Err() == nil {

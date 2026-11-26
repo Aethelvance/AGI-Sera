@@ -1,9 +1,17 @@
 import type { AudioStreamListener, AudioStreamPort, AudioStreamSnapshot } from '../domain/AudioStreamPort'
-import type { ConversationMessage, ConversationPort, ProactiveTrigger } from '../domain/ConversationPort'
+import type {
+  ClientActionEvent,
+  ConversationMessage,
+  ConversationPort,
+  GameOverPayload,
+  LiveGameContext,
+  ProactiveTrigger,
+} from '../domain/ConversationPort'
 import type { VoiceSignal } from '../domain/VoiceSignal'
 
 export interface AskSeraCallbacks {
   onThinking: () => void
+  onAction?: (action: ClientActionEvent) => void
   onSentencePreview: (text: string) => void
   onComplete: (fullText: string) => void
   onError: (message: string) => void
@@ -25,6 +33,10 @@ export class AskSeraUseCase {
     callbacks: AskSeraCallbacks,
     signal?: AbortSignal,
     proactiveTrigger?: ProactiveTrigger,
+    gameResult?: GameOverPayload,
+    gameState?: LiveGameContext,
+    knownPlayerName?: string,
+    lyricsReadyTitle?: string,
   ): Promise<void> {
     const prompt = rawPrompt.trim()
     if (!prompt && !proactiveTrigger) {
@@ -41,6 +53,7 @@ export class AskSeraUseCase {
       history,
       {
         onThinking: () => callbacks.onThinking(),
+        onAction: (action) => callbacks.onAction?.(action),
         onSentence: (_index, text) => {
           if (!receivedFirstAudio) {
             callbacks.onSentencePreview(text)
@@ -61,6 +74,10 @@ export class AskSeraUseCase {
       },
       signal,
       proactiveTrigger,
+      gameResult,
+      gameState,
+      knownPlayerName,
+      lyricsReadyTitle,
     )
   }
 

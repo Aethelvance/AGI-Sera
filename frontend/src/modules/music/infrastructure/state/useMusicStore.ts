@@ -1,0 +1,1017 @@
+import { create } from 'zustand'
+import { useAvatarStore } from '../../../avatar/infrastructure/state/useAvatarStore'
+import { useGameStore } from '../../../game/infrastructure/state/useGameStore'
+import { particleHologram } from '../../../particles/infrastructure/ParticleHologramEngine'
+import {
+  consumeVictoryVolumeDelta,
+  readDjGestureState,
+  readTwoPalmsUpState,
+  setPartyZoomLocked,
+} from '../../../vision/infrastructure/state/gestureBridge'
+import { useVisionStore } from '../../../vision/infrastructure/state/useVisionStore'
+import { useVoiceStore } from '../../../voice/infrastructure/state/useVoiceStore'
+import type {
+  MusicControlAction,
+  MusicDownloadJob,
+  MusicPlaybackMode,
+  MusicTrack,
+} from '../../domain/MusicTypes'
+import { WebAudioMusicEngine } from '../audio/WebAudioMusicEngine'
+import { MusicApiClient } from '../http/MusicApiClient'
+import { ParticleKaraokeEngine } from '../karaoke/ParticleKaraokeEngine'
+import type { KaraokePreviewSnapshot } from '../karaoke/ParticleKaraokeEngine'
+
+const api = new MusicApiClient()
+const engine = new WebAudioMusicEngine()
+const karaokeEngine = new ParticleKaraokeEngine()
+
+let initialized = false
+let jobPollTimer: number | null = null
+let clearJobTimer: number | null = null
+let pendingMusicModeTimer: number | null = null
+let gestureLoopTimer: number | null = null
+let djToastTimer: number | null = null
+let lyricsNoticeTimer: number | null = null
+let volumeHudTimer: number | null = null
+let partyExitProgressRef = 0
+let gameExitProgressRef = 0
+let lastPalmsAvgY: number | null = null
+let djHoldDir: 'none' | 'next' | 'prev' = 'none'
+let djHoldProgress = 0
+let djCooldownUntil = 0
+let voiceMicWasActiveBeforeMusicMode = false
+
+export function getKaraokeEngine(): ParticleKaraokeEngine {
+  return karaokeEngine
+}
+
+export function getMusicPlaybackTimeMs(): number {
+  return engine.getPlaybackTimeMs()
+}
+
+export function getPartyExitProgress(): number {
+  return partyExitProgressRef
+}
+
+function pickRandomTrack(tracks: MusicTrack[], excludeId?: string, preferKaraoke = false): MusicTrack | null {
+  if (tracks.length === 0) return null
+
+  if (preferKaraoke) {
+    const karaokePool = tracks.filter((t) => t.hasLyrics && t.id !== excludeId)
+    if (karaokePool.length > 0) {
+      return karaokePool[Math.floor(Math.random() * karaokePool.length)]
+    }
+  }
+
+  const basePool = tracks.filter((t) => t.isBase && t.id !== excludeId)
+  if (basePool.length > 0) {
+    return basePool[Math.floor(Math.random() * basePool.length)]
+  }
+  const anyBase = tracks.filter((t) => t.isBase)
+  if (anyBase.length > 0) {
+    return anyBase[Math.floor(Math.random() * anyBase.length)]
+  }
+  const otherPool = tracks.filter((t) => t.id !== excludeId)
+  if (otherPool.length > 0) {
+    return otherPool[Math.floor(Math.random() * otherPool.length)]
+  }
+  return tracks[0]
+}
+
+function syncDuckingFromStores(): void {
+  const avatar = useAvatarStore.getState()
+  const voice = useVoiceStore.getState()
+  const music = useMusicStore.getState()
+  const seraSpeaking = avatar.mode === 'speaking' || avatar.stream.status === 'playing'
+  const userSpeaking = voice.isHearingSpeech
+  const micOpen = voice.micStatus === 'active'
+  engine.setAcousticState({
+    mode: music.mode,
+    userVolume: music.volume,
+    partyVolume: music.partyVolume,
+    ducked: seraSpeaking || userSpeaking,
+    micOpen,
+    headphonesMode: music.headphonesMode,
+  })
+}
+
+function stopJobPolling(): void {
+  if (jobPollTimer !== null) {
+    window.clearTimeout(jobPollTimer)
+    jobPollTimer = null
+  }
+  if (clearJobTimer !== null) {
+    window.clearTimeout(clearJobTimer)
+    clearJobTimer = null
+  }
+}
+
+export interface DjGestureHint {
+  readonly direction: 'next' | 'prev'
+  readonly progress: number
+}
+
+interface MusicStoreState {
+  tracks: MusicTrack[]
+  playHistory: MusicTrack[]
+  artistQueue: MusicTrack[]
+  pendingArtistQueries: string[]
+  artistRadioLabel: string | null
+  currentTrack: MusicTrack | null
+  hasLoadedLyrics: boolean
+  karaokeNextLine: string
+  isPlaying: boolean
+  armedForFirstGesture: boolean
+  userPaused: boolean
+  mode: MusicPlaybackMode
+  volume: number
+  partyVolume: number
+  volumeHudVisible: boolean
+  headphonesMode: boolean
+  repeatTrack: boolean
+  isDrawerOpen: boolean
+  activeJob: MusicDownloadJob | null
+  exitGestureProgress: number
+  djGestureHint: DjGestureHint | null
+  djToast: string | null
+  lyricsSyncNotice: string | null
+  errorMessage: string | null
+
+  initialize: () => Promise<void>
+  startAmbientNow: () => Promise<void>
+  refreshLibrary: () => Promise<void>
+  toggleDrawer: () => void
+  closeDrawer: () => void
+  clearArtistRadio: () => void
+  playTrack: (
+    track: MusicTrack,
+    opts?: { musicMode?: boolean; crossfade?: boolean; skipHistoryPush?: boolean },
+  ) => Promise<void>
+  requestPlayQuery: (
+    query: string,
+    opts?: { musicMode?: boolean; isBase?: boolean; byArtist?: boolean },
+  ) => Promise<void>
+  togglePlayPause: () => Promise<void>
+  playNext: (showCrossfadeToast?: boolean) => Promise<void>
+  playPrevious: (showCrossfadeToast?: boolean) => Promise<void>
+  stopPlayback: () => void
+  setVolume: (volume: number, showHologram?: boolean) => void
+  setPartyVolume: (volume: number, showHud?: boolean) => void
+  toggleHeadphonesMode: () => void
+  toggleRepeat: () => void
+  toggleTrackBase: (trackId: string) => Promise<void>
+  deleteTrack: (trackId: string) => Promise<void>
+  enterMusicMode: (deferUntilSeraFinishes?: boolean, suggestedTrack?: MusicTrack) => Promise<void>
+  wakeFromMusicMode: (viaGesture?: boolean) => Promise<void>
+  syncKaraokePreview: (preview: KaraokePreviewSnapshot) => void
+  handleSeraPlayAction: (payload: Record<string, unknown>) => void
+  handleSeraControlAction: (action: MusicControlAction, payload?: Record<string, unknown>) => void
+}
+
+function showTransientDjToast(
+  message: string,
+  set: (partial: Partial<MusicStoreState>) => void,
+): void {
+  if (djToastTimer !== null) window.clearTimeout(djToastTimer)
+  set({ djToast: message })
+  djToastTimer = window.setTimeout(() => {
+    set({ djToast: null })
+  }, 2400)
+}
+
+function startUnifiedGestureWatcher(
+  set: (partial: Partial<MusicStoreState>) => void,
+  get: () => MusicStoreState,
+): void {
+  if (gestureLoopTimer !== null) return
+  let lastTick = performance.now()
+
+  gestureLoopTimer = window.setInterval(() => {
+    const now = performance.now()
+    const dt = Math.min(0.1, (now - lastTick) / 1000)
+    lastTick = now
+
+    const vision = useVisionStore.getState()
+    const gameHud = useGameStore.getState().hud
+    const gameActive = gameHud.phase !== 'idle'
+    if (vision.cameraStatus !== 'active' || !vision.gesturesEnabled) {
+      if (partyExitProgressRef > 0 || djHoldProgress > 0 || gameExitProgressRef > 0) {
+        partyExitProgressRef = 0
+        gameExitProgressRef = 0
+        djHoldProgress = 0
+        djHoldDir = 'none'
+        set({ exitGestureProgress: 0, djGestureHint: null })
+      }
+      return
+    }
+
+    // Touchless exit fallback during active mini-games: hold 🙌 (both palms up) for 1.0s
+    if (gameActive) {
+      if (gameHud.phase === 'playing') {
+        const palms = readTwoPalmsUpState()
+        if (palms.active) {
+          gameExitProgressRef = Math.min(1, gameExitProgressRef + dt / 1.0)
+          if (gameExitProgressRef >= 1) {
+            gameExitProgressRef = 0
+            useGameStore.getState().stopGame()
+          }
+        } else {
+          gameExitProgressRef = Math.max(0, gameExitProgressRef - dt * 2.5)
+        }
+      } else {
+        gameExitProgressRef = 0
+      }
+      if (partyExitProgressRef > 0 || djHoldProgress > 0) {
+        partyExitProgressRef = 0
+        djHoldProgress = 0
+        djHoldDir = 'none'
+        set({ exitGestureProgress: 0, djGestureHint: null })
+      }
+      return
+    }
+    gameExitProgressRef = 0
+
+    const st = get()
+
+    // 1. Two-palms-up exit gesture (🙌 ↑) — active during Modo Fiesta
+    if (st.mode === 'music_mode') {
+      const palms = readTwoPalmsUpState()
+      if (palms.active) {
+        const risingBoost =
+          lastPalmsAvgY !== null && lastPalmsAvgY - palms.avgY > 0.004 ? 1.45 : 1.0
+        lastPalmsAvgY = palms.avgY
+        partyExitProgressRef = Math.min(1, partyExitProgressRef + (dt / 0.56) * risingBoost)
+      } else {
+        lastPalmsAvgY = null
+        partyExitProgressRef = Math.max(0, partyExitProgressRef - dt * 2.4)
+      }
+
+      const roundedExit = Math.round(partyExitProgressRef * 100) / 100
+      if (Math.abs(roundedExit - st.exitGestureProgress) >= 0.03 || roundedExit === 0 || roundedExit >= 1) {
+        set({ exitGestureProgress: roundedExit })
+      }
+
+      if (partyExitProgressRef >= 1) {
+        partyExitProgressRef = 0
+        lastPalmsAvgY = null
+        void st.wakeFromMusicMode(true)
+        return
+      }
+    } else if (partyExitProgressRef > 0) {
+      partyExitProgressRef = 0
+      lastPalmsAvgY = null
+      set({ exitGestureProgress: 0 })
+    }
+
+    // 1b. Two-hand air volume fader (✋ open palm up + ✌️ Victory V moving up/down)
+    //     Works in Modo Fiesta (10%..200% BOOST) AND Modo Ambiente (8%..100%) with 3D particle meter!
+    const volDelta = consumeVictoryVolumeDelta()
+    if (Math.abs(volDelta) > 0.002) {
+      if (st.mode === 'music_mode') {
+        st.setPartyVolume(st.partyVolume + volDelta, true)
+      } else {
+        st.setVolume(st.volume + volDelta * 0.65, true)
+      }
+    }
+
+    // 2. DJ Crossfade hand gestures (works in Modo Fiesta AND Ambiente when camera is active!):
+    //    - Left open palm up + Right pinch => NEXT track with smooth 2.1s crossfade
+    //    - Right open palm up + Left pinch => PREVIOUS track with smooth 2.1s crossfade
+    const dj = readDjGestureState()
+    if (now < djCooldownUntil || st.tracks.length === 0) {
+      if (djHoldProgress > 0) {
+        djHoldProgress = 0
+        djHoldDir = 'none'
+        set({ djGestureHint: null })
+      }
+      return
+    }
+
+    if (dj !== 'none') {
+      if (djHoldDir !== dj) {
+        djHoldDir = dj
+        djHoldProgress = 0
+      }
+      djHoldProgress = Math.min(1, djHoldProgress + dt / 0.28)
+      const roundedDj = Math.round(djHoldProgress * 100) / 100
+      set({ djGestureHint: { direction: dj, progress: roundedDj } })
+
+      if (djHoldProgress >= 1) {
+        const triggered = djHoldDir
+        djHoldProgress = 0
+        djHoldDir = 'none'
+        djCooldownUntil = now + 1550
+        set({ djGestureHint: null })
+        if (triggered === 'next') {
+          void st.playNext(true)
+        } else if (triggered === 'prev') {
+          void st.playPrevious(true)
+        }
+      }
+    } else if (djHoldProgress > 0) {
+      djHoldProgress = Math.max(0, djHoldProgress - dt * 3.5)
+      if (djHoldProgress <= 0.02) {
+        djHoldProgress = 0
+        djHoldDir = 'none'
+        set({ djGestureHint: null })
+      } else {
+        set({ djGestureHint: { direction: djHoldDir === 'prev' ? 'prev' : 'next', progress: djHoldProgress } })
+      }
+    }
+  }, 33)
+}
+
+export const useMusicStore = create<MusicStoreState>((set, get) => ({
+  tracks: [],
+  playHistory: [],
+  artistQueue: [],
+  pendingArtistQueries: [],
+  artistRadioLabel: null,
+  currentTrack: null,
+  hasLoadedLyrics: false,
+  karaokeNextLine: '',
+  isPlaying: false,
+  armedForFirstGesture: false,
+  userPaused: false,
+  mode: 'ambient',
+  volume: 0.42,
+  partyVolume: 1.0,
+  volumeHudVisible: false,
+  headphonesMode: false,
+  repeatTrack: false,
+  isDrawerOpen: false,
+  activeJob: null,
+  exitGestureProgress: 0,
+  djGestureHint: null,
+  djToast: null,
+  lyricsSyncNotice: null,
+  errorMessage: null,
+
+  initialize: async () => {
+    if (initialized) return
+    initialized = true
+
+    engine.bindCallbacks({
+      onEnded: () => {
+        const state = get()
+        if (state.repeatTrack && state.currentTrack) {
+          void state.playTrack(state.currentTrack, { crossfade: false, skipHistoryPush: true })
+        } else {
+          void state.playNext(false)
+        }
+      },
+      onPlayStateChange: (playing) => {
+        set({ isPlaying: playing })
+      },
+      onMediaSessionAction: (action) => {
+        const st = get()
+        if (action === 'play') {
+          if (!st.isPlaying) void st.togglePlayPause()
+        } else if (action === 'pause') {
+          if (st.isPlaying) void st.togglePlayPause()
+        } else if (action === 'nexttrack') {
+          void st.playNext(false)
+        } else if (action === 'previoustrack') {
+          void st.playPrevious(false)
+        }
+      },
+    })
+
+    useAvatarStore.subscribe(syncDuckingFromStores)
+    useVoiceStore.subscribe(syncDuckingFromStores)
+    syncDuckingFromStores()
+    startUnifiedGestureWatcher(set, get)
+
+    await get().refreshLibrary()
+
+    // Arm a random base instrumental track to fade in smoothly on the user's first gesture
+    const initialTracks = get().tracks
+    const starter = pickRandomTrack(initialTracks, undefined, false)
+    if (starter && !get().currentTrack) {
+      set({ currentTrack: starter, armedForFirstGesture: true })
+
+      const unlockOnce = () => {
+        window.removeEventListener('pointerdown', unlockOnce)
+        window.removeEventListener('keydown', unlockOnce)
+        const st = get()
+        if (st.armedForFirstGesture && !st.isPlaying && !st.userPaused && st.currentTrack) {
+          set({ armedForFirstGesture: false })
+          void st.playTrack(st.currentTrack, { crossfade: false, skipHistoryPush: true })
+        }
+      }
+      window.addEventListener('pointerdown', unlockOnce, { passive: true })
+      window.addEventListener('keydown', unlockOnce, { passive: true })
+    }
+  },
+
+  startAmbientNow: async () => {
+    await get().initialize()
+    const st = get()
+    if (st.isPlaying) return
+    const target = st.currentTrack ?? pickRandomTrack(st.tracks, undefined, false)
+    if (!target) return
+    set({ armedForFirstGesture: false, userPaused: false })
+    await st.playTrack(target, { crossfade: false, skipHistoryPush: true })
+  },
+
+  refreshLibrary: async () => {
+    try {
+      const data = await api.fetchLibrary()
+      set({ tracks: data.tracks ?? [], errorMessage: null })
+    } catch (err) {
+      set({
+        errorMessage: err instanceof Error ? err.message : 'No se pudo cargar la biblioteca.',
+      })
+    }
+  },
+
+  toggleDrawer: () => set((s) => ({ isDrawerOpen: !s.isDrawerOpen })),
+  closeDrawer: () => set({ isDrawerOpen: false }),
+  clearArtistRadio: () => set({ artistQueue: [], pendingArtistQueries: [], artistRadioLabel: null }),
+
+  syncKaraokePreview: (preview) => {
+    if (get().karaokeNextLine !== preview.nextLine) {
+      set({ karaokeNextLine: preview.nextLine })
+    }
+  },
+
+  playTrack: async (track, opts) => {
+    const prev = get().currentTrack
+    const nextHistory =
+      !opts?.skipHistoryPush && prev && prev.id !== track.id
+        ? [...get().playHistory, prev].slice(-25)
+        : get().playHistory
+
+    karaokeEngine.setLyrics(null)
+    set({
+      currentTrack: track,
+      playHistory: nextHistory,
+      hasLoadedLyrics: false,
+      karaokeNextLine: '',
+      armedForFirstGesture: false,
+      userPaused: false,
+      errorMessage: null,
+    })
+
+    // Load synced lyrics immediately if cached (~10ms local JSON), or auto-watch progressive sync for local downloads!
+    if (track.hasLyrics) {
+      void api.fetchLyrics(track.id).then((lyrics) => {
+        if (get().currentTrack?.id === track.id && lyrics && lyrics.lines.length > 0) {
+          karaokeEngine.setLyrics(lyrics)
+          set({
+            hasLoadedLyrics: true,
+            karaokeNextLine: lyrics.lines[0]?.text ?? '',
+          })
+        }
+      })
+    } else if (!track.isBase && track.source !== 'spotify_local') {
+      watchLyricsSyncForTrack(track, set, get)
+    }
+
+    if (opts?.musicMode) {
+      await get().enterMusicMode(true)
+    }
+
+    const ok = await engine.playTrack(track, api.streamUrl(track.id), opts?.crossfade ?? true)
+    if (!ok) {
+      set({
+        armedForFirstGesture: true,
+        isPlaying: false,
+      })
+    }
+    syncDuckingFromStores()
+  },
+
+  requestPlayQuery: async (rawQuery, opts) => {
+    const query = rawQuery.trim()
+    if (!query) return
+    set({ errorMessage: null })
+
+    try {
+      const res = await api.requestPlay(query, opts)
+      if (res.queue && res.queue.length > 0 && res.artistLabel) {
+        set({
+          artistQueue: [...res.queue],
+          pendingArtistQueries: [],
+          artistRadioLabel: res.artistLabel,
+        })
+      }
+      if (res.track) {
+        await get().refreshLibrary()
+        await get().playTrack(res.track, { musicMode: res.musicMode })
+        return
+      }
+      if (res.job) {
+        trackDownloadJob(res.job, set, get)
+      }
+    } catch (err) {
+      set({
+        errorMessage: err instanceof Error ? err.message : 'Error solicitando la música.',
+      })
+    }
+  },
+
+  togglePlayPause: async () => {
+    const st = get()
+    set({ armedForFirstGesture: false })
+
+    if (st.isPlaying) {
+      set({ userPaused: true })
+      engine.pause(280)
+      return
+    }
+
+    set({ userPaused: false })
+    if (st.currentTrack) {
+      const resumed = await engine.resume()
+      if (!resumed) {
+        await st.playTrack(st.currentTrack, { crossfade: false, skipHistoryPush: true })
+      }
+      return
+    }
+
+    const next = pickRandomTrack(st.tracks, undefined, st.mode === 'music_mode')
+    if (next) {
+      await st.playTrack(next, { crossfade: false, skipHistoryPush: true })
+    }
+  },
+
+  playNext: async (showCrossfadeToast = false) => {
+    const st = get()
+
+    // If an Artist Radio is active, stay on that artist's local queue or fetch their next queued YouTube song!
+    if (st.artistRadioLabel) {
+      const curIdx = st.artistQueue.findIndex((t) => t.id === st.currentTrack?.id)
+      if (curIdx >= 0 && curIdx + 1 < st.artistQueue.length) {
+        const nextArtistTrack = st.artistQueue[curIdx + 1]
+        if (showCrossfadeToast) {
+          showTransientDjToast(`Crossfade (${st.artistRadioLabel}) → ${nextArtistTrack.title}`, set)
+          particleHologram.showSkip('next', nextArtistTrack.title)
+        }
+        await st.playTrack(nextArtistTrack, { crossfade: true })
+        return
+      }
+
+      if (st.pendingArtistQueries.length > 0) {
+        const [nextQuery, ...restQueries] = st.pendingArtistQueries
+        set({ pendingArtistQueries: restQueries })
+        if (showCrossfadeToast) {
+          showTransientDjToast(`Preparando siguiente de ${st.artistRadioLabel}…`, set)
+          particleHologram.showSkip('next', st.artistRadioLabel)
+        }
+        await st.requestPlayQuery(nextQuery, { musicMode: st.mode === 'music_mode' })
+        return
+      }
+
+      if (st.artistQueue.length > 1) {
+        const wrapped = st.artistQueue[0].id === st.currentTrack?.id ? st.artistQueue[1] : st.artistQueue[0]
+        if (showCrossfadeToast) {
+          showTransientDjToast(`Crossfade (${st.artistRadioLabel}) → ${wrapped.title}`, set)
+          particleHologram.showSkip('next', wrapped.title)
+        }
+        await st.playTrack(wrapped, { crossfade: true })
+        return
+      }
+    }
+
+    const next = pickRandomTrack(st.tracks, st.currentTrack?.id, st.mode === 'music_mode')
+    if (!next) return
+    if (showCrossfadeToast) {
+      showTransientDjToast(`Crossfade siguiente → ${next.title}`, set)
+      particleHologram.showSkip('next', next.title)
+    }
+    await st.playTrack(next, { crossfade: true })
+  },
+
+  playPrevious: async (showCrossfadeToast = false) => {
+    const st = get()
+    const history = st.playHistory
+    let prevTrack: MusicTrack | null = null
+    if (history.length > 0) {
+      prevTrack = history[history.length - 1]
+      set({ playHistory: history.slice(0, -1) })
+    } else if (st.tracks.length > 1) {
+      const idx = st.tracks.findIndex((t) => t.id === st.currentTrack?.id)
+      const prevIdx = idx > 0 ? idx - 1 : st.tracks.length - 1
+      prevTrack = st.tracks[prevIdx]
+    }
+    if (!prevTrack) return
+    if (showCrossfadeToast) {
+      showTransientDjToast(`Crossfade anterior ← ${prevTrack.title}`, set)
+      particleHologram.showSkip('prev', prevTrack.title)
+    }
+    await st.playTrack(prevTrack, { crossfade: true, skipHistoryPush: true })
+  },
+
+  stopPlayback: () => {
+    if (get().mode === 'music_mode') {
+      void get().wakeFromMusicMode(false)
+    }
+    karaokeEngine.setLyrics(null)
+    set({
+      userPaused: true,
+      armedForFirstGesture: false,
+      isPlaying: false,
+      hasLoadedLyrics: false,
+      karaokeNextLine: '',
+    })
+    engine.stop()
+  },
+
+  setVolume: (volume, showHologram = false) => {
+    const clamped = Math.max(0.05, Math.min(1.0, volume))
+    set({ volume: clamped })
+    if (showHologram) {
+      particleHologram.showVolume(Math.round(clamped * 100))
+    }
+    syncDuckingFromStores()
+  },
+
+  setPartyVolume: (volume, showHud = false) => {
+    const clamped = Math.max(0.1, Math.min(2.0, volume))
+    set({ partyVolume: clamped, ...(showHud ? { volumeHudVisible: true } : {}) })
+    if (showHud) {
+      particleHologram.showVolume(Math.round(clamped * 100))
+      if (volumeHudTimer !== null) window.clearTimeout(volumeHudTimer)
+      volumeHudTimer = window.setTimeout(() => {
+        set({ volumeHudVisible: false })
+      }, 1350)
+    }
+    syncDuckingFromStores()
+  },
+
+  toggleHeadphonesMode: () => {
+    set((s) => ({ headphonesMode: !s.headphonesMode }))
+    syncDuckingFromStores()
+  },
+
+  toggleRepeat: () => set((s) => ({ repeatTrack: !s.repeatTrack })),
+
+  toggleTrackBase: async (trackId) => {
+    const target = get().tracks.find((t) => t.id === trackId)
+    if (!target || target.source === 'spotify_local') return
+    try {
+      const updated = await api.setBaseTrack(trackId, !target.isBase)
+      set((s) => ({
+        tracks: s.tracks.map((t) => (t.id === updated.id ? updated : t)),
+        currentTrack: s.currentTrack?.id === updated.id ? updated : s.currentTrack,
+      }))
+    } catch (err) {
+      set({
+        errorMessage: err instanceof Error ? err.message : 'No se pudo actualizar la pista.',
+      })
+    }
+  },
+
+  deleteTrack: async (trackId) => {
+    const target = get().tracks.find((t) => t.id === trackId)
+    if (target?.source === 'spotify_local') return
+    try {
+      await api.deleteTrack(trackId)
+      const wasCurrent = get().currentTrack?.id === trackId
+      set((s) => ({
+        tracks: s.tracks.filter((t) => t.id !== trackId),
+        currentTrack: wasCurrent ? null : s.currentTrack,
+      }))
+      if (wasCurrent) {
+        engine.stop()
+      }
+    } catch (err) {
+      set({
+        errorMessage: err instanceof Error ? err.message : 'No se pudo eliminar la pista.',
+      })
+    }
+  },
+
+  enterMusicMode: async (deferUntilSeraFinishes = false, suggestedTrack?: MusicTrack) => {
+    if (pendingMusicModeTimer !== null) {
+      window.clearTimeout(pendingMusicModeTimer)
+      pendingMusicModeTimer = null
+    }
+
+    const activateNow = async () => {
+      const voiceState = useVoiceStore.getState()
+      if (get().mode !== 'music_mode') {
+        voiceMicWasActiveBeforeMusicMode =
+          voiceState.micStatus === 'active' || voiceState.micStatus === 'requesting'
+      }
+      voiceState.setMusicModePaused(true)
+
+      setPartyZoomLocked(true)
+      set({
+        mode: 'music_mode',
+        exitGestureProgress: 0,
+      })
+      syncDuckingFromStores()
+
+      // Silently activate camera gestures for 🙌 exit and ✋+🤏 DJ crossfades
+      const vision = useVisionStore.getState()
+      if (!vision.gesturesEnabled) {
+        vision.toggleGestures()
+      }
+      if (vision.cameraStatus !== 'active' && vision.cameraStatus !== 'requesting') {
+        void vision.requestCamera()
+      }
+
+      const st = get()
+      const currentIsAmbientBase = st.currentTrack?.isBase && !st.currentTrack.hasLyrics
+      if (!st.isPlaying || (suggestedTrack && currentIsAmbientBase)) {
+        const chosen =
+          suggestedTrack ??
+          (currentIsAmbientBase
+            ? pickRandomTrack(st.tracks, st.currentTrack?.id, true)
+            : st.currentTrack ?? pickRandomTrack(st.tracks, undefined, true))
+        if (chosen) {
+          if (chosen.id === st.currentTrack?.id && !st.isPlaying) {
+            const resumed = await engine.resume()
+            if (!resumed) {
+              await st.playTrack(chosen, { crossfade: false, skipHistoryPush: true })
+            }
+          } else {
+            await st.playTrack(chosen, { crossfade: true })
+          }
+        }
+      }
+    }
+
+    if (deferUntilSeraFinishes) {
+      const avatar = useAvatarStore.getState()
+      const seraBusy = avatar.isRequesting || avatar.stream.status === 'playing' || avatar.mode === 'speaking'
+      if (seraBusy) {
+        const deadline = Date.now() + 4800
+        const waitLoop = () => {
+          const av = useAvatarStore.getState()
+          const stillSpeaking = av.isRequesting || av.stream.status === 'playing' || av.mode === 'speaking'
+          if (!stillSpeaking || Date.now() >= deadline) {
+            pendingMusicModeTimer = null
+            void activateNow()
+          } else {
+            pendingMusicModeTimer = window.setTimeout(waitLoop, 220)
+          }
+        }
+        pendingMusicModeTimer = window.setTimeout(waitLoop, 260)
+        return
+      }
+    }
+
+    await activateNow()
+  },
+
+  wakeFromMusicMode: async (viaGesture = false) => {
+    if (pendingMusicModeTimer !== null) {
+      window.clearTimeout(pendingMusicModeTimer)
+      pendingMusicModeTimer = null
+    }
+    partyExitProgressRef = 0
+    lastPalmsAvgY = null
+    setPartyZoomLocked(false)
+
+    if (get().isPlaying) {
+      engine.pause(300)
+    }
+    engine.playWakeChime()
+
+    set({
+      mode: 'ambient',
+      exitGestureProgress: 0,
+      volumeHudVisible: false,
+      userPaused: true,
+    })
+    syncDuckingFromStores()
+
+    const voice = useVoiceStore.getState()
+    voice.setMusicModePaused(false)
+    if (viaGesture || voiceMicWasActiveBeforeMusicMode) {
+      voiceMicWasActiveBeforeMusicMode = false
+      window.setTimeout(() => {
+        void useVoiceStore.getState().startMic()
+      }, 240)
+    }
+  },
+
+  handleSeraPlayAction: (payload) => {
+    const musicMode = payload.musicMode === true
+    const rawTrack = payload.track as MusicTrack | undefined
+    const rawJob = payload.job as MusicDownloadJob | undefined
+    const rawQueue = payload.queue as MusicTrack[] | undefined
+    const artistLabel = typeof payload.artistLabel === 'string' && payload.artistLabel.trim() ? payload.artistLabel.trim() : null
+
+    if (rawQueue && rawQueue.length > 0 && artistLabel) {
+      set({
+        artistQueue: [...rawQueue],
+        pendingArtistQueries: [],
+        artistRadioLabel: artistLabel,
+      })
+    } else if (!artistLabel && rawTrack) {
+      // Explicit specific song clears any unrelated artist filter
+      set({ artistQueue: [], pendingArtistQueries: [], artistRadioLabel: null })
+    }
+
+    if (rawTrack && rawTrack.id) {
+      void get().refreshLibrary()
+      void get().playTrack(rawTrack, { musicMode })
+      return
+    }
+    if (rawJob && rawJob.id) {
+      trackDownloadJob({ ...rawJob, musicMode, artistLabel: artistLabel ?? rawJob.artistLabel }, set, get)
+    }
+  },
+
+  handleSeraControlAction: (action, payload) => {
+    const st = get()
+    switch (action) {
+      case 'pause':
+        if (st.isPlaying) {
+          set({ userPaused: true })
+          engine.pause(280)
+        }
+        break
+      case 'resume':
+        if (!st.isPlaying) {
+          void st.togglePlayPause()
+        }
+        break
+      case 'next':
+        void st.playNext(true)
+        break
+      case 'previous':
+        void st.playPrevious(true)
+        break
+      case 'stop':
+        st.stopPlayback()
+        break
+      case 'volume_up':
+        if (st.mode === 'music_mode') {
+          st.setPartyVolume(st.partyVolume + 0.25, true)
+        } else {
+          st.setVolume(st.volume + 0.16, true)
+        }
+        break
+      case 'volume_down':
+        if (st.mode === 'music_mode') {
+          st.setPartyVolume(st.partyVolume - 0.25, true)
+        } else {
+          st.setVolume(st.volume - 0.16, true)
+        }
+        break
+      case 'enter_music_mode': {
+        const suggested = payload?.suggestedTrack as MusicTrack | undefined
+        void st.enterMusicMode(true, suggested)
+        break
+      }
+      case 'exit_music_mode':
+        void st.wakeFromMusicMode(false)
+        break
+      case 'toggle_base':
+        if (st.currentTrack) {
+          void st.toggleTrackBase(st.currentTrack.id)
+        }
+        break
+    }
+  },
+}))
+
+const activeLyricsWatchers = new Set<string>()
+
+function watchLyricsSyncForTrack(
+  track: MusicTrack,
+  set: (partial: Partial<MusicStoreState>) => void,
+  get: () => MusicStoreState,
+): void {
+  if (track.hasLyrics || track.isBase || track.source === 'spotify_local') return
+  if (activeLyricsWatchers.has(track.id)) return
+  activeLyricsWatchers.add(track.id)
+
+  set({ lyricsSyncNotice: `Sincronizando letra de «${track.title}»…` })
+  let attempts = 0
+  let lastLoadedLines = 0
+  const maxAttempts = 95
+
+  const check = async () => {
+    attempts++
+    const status = await api.fetchLyricsStatus(track.id)
+    if (!status || status.status === 'unavailable' || attempts >= maxAttempts) {
+      activeLyricsWatchers.delete(track.id)
+      set({ lyricsSyncNotice: null })
+      return
+    }
+
+    // Progressive 30s-window hot-load while Whisper aligns the rest of the song!
+    if (status.status === 'aligning' && (status.linesCount ?? 0) > lastLoadedLines) {
+      const partial = await api.fetchLyrics(track.id)
+      if (partial && partial.lines.length > lastLoadedLines) {
+        lastLoadedLines = partial.lines.length
+        if (get().currentTrack?.id === track.id) {
+          karaokeEngine.updateLyricsIncremental(partial)
+          set({
+            hasLoadedLyrics: true,
+            karaokeNextLine: partial.lines[0]?.text ?? '',
+          })
+        }
+      }
+    }
+
+    if (status.status === 'ready') {
+      activeLyricsWatchers.delete(track.id)
+      await get().refreshLibrary()
+      // Hot-load final complete lyrics into 3D Particle Karaoke without flickering!
+      if (get().currentTrack?.id === track.id) {
+        const lrc = await api.fetchLyrics(track.id)
+        if (lrc && lrc.lines.length > 0 && get().currentTrack?.id === track.id) {
+          karaokeEngine.updateLyricsIncremental(lrc)
+          set({
+            hasLoadedLyrics: true,
+            karaokeNextLine: lrc.lines[0]?.text ?? '',
+          })
+        }
+      }
+
+      if (lyricsNoticeTimer !== null) window.clearTimeout(lyricsNoticeTimer)
+      set({ lyricsSyncNotice: `Letra lista · Karaoke 3D (${track.title})` })
+      lyricsNoticeTimer = window.setTimeout(() => {
+        set({ lyricsSyncNotice: null })
+      }, 3600)
+
+      // In Ambiente mode (not Modo Fiesta), let Sera enthusiastically announce the new karaoke lyrics!
+      if (get().mode !== 'music_mode') {
+        void useAvatarStore.getState().triggerProactive('lyrics_ready', track.title)
+      }
+      return
+    }
+
+    window.setTimeout(() => {
+      void check()
+    }, 1100)
+  }
+
+  window.setTimeout(() => {
+    void check()
+  }, 900)
+}
+
+function trackDownloadJob(
+  initialJob: MusicDownloadJob,
+  set: (partial: Partial<MusicStoreState>) => void,
+  get: () => MusicStoreState,
+): void {
+  stopJobPolling()
+  set({ activeJob: initialJob, errorMessage: null })
+  particleHologram.showDownloadProgress(initialJob.percent, initialJob.title || initialJob.query)
+
+  const poll = async () => {
+    try {
+      const latest = await api.fetchJob(initialJob.id)
+      set({ activeJob: latest })
+      if (latest.status !== 'error') {
+        particleHologram.showDownloadProgress(latest.percent, latest.title || latest.query)
+      }
+
+      if (latest.status === 'ready' && latest.track) {
+        stopJobPolling()
+        await get().refreshLibrary()
+        const artistLbl = latest.artistLabel || initialJob.artistLabel
+        if (artistLbl) {
+          const existingQ = get().artistQueue.filter((t) => t.id !== latest.track!.id)
+          set({
+            artistRadioLabel: artistLbl,
+            artistQueue: [...existingQ, latest.track],
+            ...(latest.pendingArtistQueries && latest.pendingArtistQueries.length > 0
+              ? { pendingArtistQueries: [...latest.pendingArtistQueries] }
+              : {}),
+          })
+        }
+        await get().playTrack(latest.track, { musicMode: latest.musicMode || initialJob.musicMode })
+        watchLyricsSyncForTrack(latest.track, set, get)
+        clearJobTimer = window.setTimeout(() => {
+          if (get().activeJob?.id === latest.id) {
+            set({ activeJob: null })
+          }
+        }, 2200)
+        return
+      }
+
+      if (latest.status === 'error') {
+        stopJobPolling()
+        particleHologram.dismiss()
+        clearJobTimer = window.setTimeout(() => {
+          if (get().activeJob?.id === latest.id) {
+            set({ activeJob: null })
+          }
+        }, 4500)
+        return
+      }
+
+      jobPollTimer = window.setTimeout(() => {
+        void poll()
+      }, 450)
+    } catch {
+      jobPollTimer = window.setTimeout(() => {
+        void poll()
+      }, 900)
+    }
+  }
+
+  jobPollTimer = window.setTimeout(() => {
+    void poll()
+  }, 400)
+}

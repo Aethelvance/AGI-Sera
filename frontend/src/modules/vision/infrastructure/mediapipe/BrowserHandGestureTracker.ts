@@ -1,7 +1,19 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision'
 import { HandGestureController } from '../../domain/HandGesture'
 import type { ActiveGestureMode, HandLandmarkPoint } from '../../domain/HandGesture'
-import { pushGestureCameraDelta, resetGestureCameraDelta } from '../state/gestureBridge'
+import {
+  isGameInputLocked,
+  isPartyZoomLocked,
+  publishDjGestureState,
+  publishDualPinchState,
+  publishPrimaryHandState,
+  publishTankControlState,
+  publishTwoPalmsUpState,
+  pushGestureCameraDelta,
+  pushVictoryVolumeDelta,
+  resetDualPinchState,
+  resetGestureCameraDelta,
+} from '../state/gestureBridge'
 
 const WASM_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm'
 const HAND_MODEL_URL =
@@ -83,8 +95,19 @@ export class BrowserHandGestureTracker {
         )
 
         const cmd = this.controller.update(hands)
-        if (cmd.deltaAzimuth !== 0 || cmd.deltaPolar !== 0 || cmd.deltaDolly !== 0) {
-          pushGestureCameraDelta(cmd.deltaAzimuth, cmd.deltaPolar, cmd.deltaDolly)
+        publishDualPinchState(cmd.dualPinch)
+        publishPrimaryHandState(cmd.primaryHand)
+        publishTankControlState(cmd.tankControl)
+        publishTwoPalmsUpState(cmd.twoPalmsUp)
+        publishDjGestureState(cmd.djGesture)
+
+        if (!isGameInputLocked()) {
+          if (cmd.djVolumeDelta !== 0) {
+            // Two-hand combo (✋ open palm up + ✌️ Victory V up/down) drives live volume fader up to 200%
+            pushVictoryVolumeDelta(cmd.djVolumeDelta)
+          } else if (cmd.deltaAzimuth !== 0 || cmd.deltaPolar !== 0 || cmd.deltaDolly !== 0) {
+            pushGestureCameraDelta(cmd.deltaAzimuth, cmd.deltaPolar, isPartyZoomLocked() ? 0 : cmd.deltaDolly)
+          }
         }
 
         if (cmd.mode !== this.lastMode) {
@@ -106,6 +129,7 @@ export class BrowserHandGestureTracker {
     }
     this.controller.reset()
     resetGestureCameraDelta()
+    resetDualPinchState()
     this.lastMode = 'none'
   }
 

@@ -1,5 +1,7 @@
 import { create } from 'zustand'
 import { useAvatarStore } from '../../../avatar/infrastructure/state/useAvatarStore'
+import { registerEnsureCameraActive, useGameStore } from '../../../game/infrastructure/state/useGameStore'
+import { useMusicStore } from '../../../music/infrastructure/state/useMusicStore'
 import { useVoiceStore } from '../../../voice/infrastructure/state/useVoiceStore'
 import { AnalyzeVisionFrameUseCase } from '../../application/AnalyzeVisionFrameUseCase'
 import type { ActiveGestureMode } from '../../domain/HandGesture'
@@ -28,8 +30,9 @@ interface VisionStoreState {
   workerConnected: boolean
   mediaStream: MediaStream | null
   perception: VisualPerceptionState
-  /** Decoupled trigger so both the UI button and future double-clap detector toggle the PiP cleanly. */
+  /** Decoupled trigger so both voice commands and keyboard shortcut toggle the PiP cleanly. */
   togglePreview: () => Promise<void>
+  setPreviewOpen: (open: boolean) => Promise<void>
   requestCamera: () => Promise<void>
   stopCamera: () => void
   toggleOverlay: () => void
@@ -137,8 +140,13 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
   },
 
   togglePreview: async () => {
-    const { isPreviewOpen, cameraStatus, requestCamera } = get()
-    if (!isPreviewOpen) {
+    const { isPreviewOpen, setPreviewOpen } = get()
+    await setPreviewOpen(!isPreviewOpen)
+  },
+
+  setPreviewOpen: async (open) => {
+    const { cameraStatus, requestCamera } = get()
+    if (open) {
       set({ isPreviewOpen: true })
       if (cameraStatus !== 'active' && cameraStatus !== 'requesting') {
         await requestCamera()
@@ -192,8 +200,14 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
         proactiveEngine.notifyUserInteracted()
       }
 
+      const gameActive = useGameStore.getState().hud.phase !== 'idle'
+      const partyActive = useMusicStore.getState().mode === 'music_mode'
       const assistantBusy =
-        avatar.isRequesting || avatar.stream.status !== 'idle' || avatar.mode !== 'idle'
+        gameActive ||
+        partyActive ||
+        avatar.isRequesting ||
+        avatar.stream.status !== 'idle' ||
+        avatar.mode !== 'idle'
       const userSpeaking = voice.isHearingSpeech || voice.waitingMore
 
       const trigger = proactiveEngine.tick({
@@ -222,3 +236,5 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
     }
   },
 }))
+
+registerEnsureCameraActive(() => useVisionStore.getState().requestCamera())

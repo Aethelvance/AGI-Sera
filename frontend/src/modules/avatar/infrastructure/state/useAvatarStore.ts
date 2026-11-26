@@ -1,8 +1,20 @@
 import { create } from 'zustand'
+import type { LeaderboardByGame, SwarmGameId } from '../../../game/domain/LeaderboardTypes'
+import { getActiveGameEngine } from '../../../game/infrastructure/state/gameRuntime'
+import { registerGameOverReporter, useGameStore } from '../../../game/infrastructure/state/useGameStore'
+import type { MusicControlAction } from '../../../music/domain/MusicTypes'
+import { useMusicStore } from '../../../music/infrastructure/state/useMusicStore'
+import { useVisionStore } from '../../../vision/infrastructure/state/useVisionStore'
 import { AskSeraUseCase } from '../../application/AskSeraUseCase'
 import { IDLE_AUDIO_STREAM_SNAPSHOT } from '../../domain/AudioStreamPort'
 import type { AudioStreamSnapshot } from '../../domain/AudioStreamPort'
-import type { ConversationMessage, ProactiveTrigger } from '../../domain/ConversationPort'
+import type {
+  ClientActionEvent,
+  ConversationMessage,
+  GameOverPayload,
+  LiveGameContext,
+  ProactiveTrigger,
+} from '../../domain/ConversationPort'
 import { DEFAULT_SWARM_MOTION, DEFAULT_SWARM_VISUAL } from '../../domain/SwarmState'
 import type {
   AvatarMode,
@@ -20,6 +32,68 @@ const askSeraUseCase = new AskSeraUseCase(
 
 let activeAbortController: AbortController | null = null
 
+function parseSwarmGameId(raw: unknown): SwarmGameId {
+  if (raw === 'neon_pong') return 'neon_pong'
+  if (raw === 'tank_1990') return 'tank_1990'
+  return 'space_shooter'
+}
+
+function dispatchSeraClientAction(action: ClientActionEvent): void {
+  const payload = action.payload ?? {}
+  if (action.type === 'start_swarm_game') {
+    const gameId = parseSwarmGameId(payload.gameId)
+    const playerName =
+      typeof payload.playerName === 'string' && payload.playerName.trim()
+        ? payload.playerName.trim()
+        : 'Piloto'
+    const topScore = typeof payload.topScore === 'number' ? payload.topScore : undefined
+    useGameStore.getState().startGame(gameId, playerName, topScore)
+    return
+  }
+
+  if (action.type === 'stop_swarm_game') {
+    useGameStore.getState().stopGame()
+    return
+  }
+
+  if (action.type === 'show_leaderboard') {
+    const focusGame = parseSwarmGameId(payload.gameId)
+    const byGame =
+      payload.byGame && typeof payload.byGame === 'object'
+        ? (payload.byGame as Partial<LeaderboardByGame>)
+        : undefined
+    void useGameStore.getState().showParticleLeaderboard(focusGame, byGame)
+    return
+  }
+
+  if (action.type === 'camera_control') {
+    const camAction = typeof payload.action === 'string' ? payload.action : ''
+    const vision = useVisionStore.getState()
+    if (camAction === 'show_preview') {
+      void vision.setPreviewOpen(true)
+    } else if (camAction === 'hide_preview') {
+      void vision.setPreviewOpen(false)
+    } else if (camAction === 'enable') {
+      void vision.requestCamera()
+    } else if (camAction === 'disable') {
+      vision.stopCamera()
+    }
+    return
+  }
+
+  if (action.type === 'music_play') {
+    useMusicStore.getState().handleSeraPlayAction(payload)
+    return
+  }
+
+  if (action.type === 'music_control') {
+    const musicAction = typeof payload.action === 'string' ? (payload.action as MusicControlAction) : null
+    if (musicAction) {
+      useMusicStore.getState().handleSeraControlAction(musicAction, payload)
+    }
+  }
+}
+
 interface AvatarStoreState {
   mode: AvatarMode
   stream: AudioStreamSnapshot
@@ -35,7 +109,8 @@ interface AvatarStoreState {
   setVisual: (partial: Partial<SwarmVisualConfig>) => void
   resetVisual: () => void
   askSera: (prompt: string) => Promise<void>
-  triggerProactive: (trigger: ProactiveTrigger) => Promise<void>
+  triggerProactive: (trigger: ProactiveTrigger, lyricsReadyTitle?: string) => Promise<void>
+  reportGameOver: (result: GameOverPayload) => Promise<void>
   stopConversation: () => void
   sampleVoice: () => VoiceSignal
 }
@@ -96,6 +171,22 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
 
       const previousHistory = get().history
       const gapMs = Math.min(get().visual.sequenceGapMs, 180)
+      const liveHud = getActiveGameEngine().getHudSnapshot()
+      const liveGameContext: LiveGameContext | undefined =
+        liveHud.phase !== 'idle'
+          ? {
+              active: true,
+              gameId: liveHud.gameId,
+              phase: liveHud.phase,
+              playerName: liveHud.playerName,
+              score: liveHud.score,
+              wave: liveHud.wave,
+              lives: liveHud.lives,
+              maxLives: liveHud.maxLives,
+              shipsDestroyed: liveHud.shipsDestroyed,
+              topScore: liveHud.topScore,
+            }
+          : undefined
 
       set({
         isRequesting: true,
@@ -115,6 +206,9 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
               if (get().stream.status !== 'playing') {
                 set({ mode: 'thinking' })
               }
+            },
+            onAction: (action) => {
+              dispatchSeraClientAction(action)
             },
             onSentencePreview: (text) => {
               set({ previewSubtitle: text })
@@ -141,6 +235,10 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
             },
           },
           controller.signal,
+          undefined,
+          undefined,
+          liveGameContext,
+          useGameStore.getState().lastPlayerName || undefined,
         )
       } catch (error) {
         if (controller.signal.aborted) {
@@ -166,7 +264,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
       }
     },
 
-    triggerProactive: async (trigger) => {
+    triggerProactive: async (trigger, lyricsReadyTitle) => {
       const current = get()
       if (current.isRequesting || current.stream.status === 'playing' || current.mode !== 'idle') {
         return
@@ -183,6 +281,82 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
         mode: 'thinking',
         errorMessage: null,
         previewSubtitle: null,
+      })
+
+      try {
+        await askSeraUseCase.execute(
+          '',
+          previousHistory,
+          gapMs,
+          {
+            onThinking: () => {
+              if (get().stream.status !== 'playing') {
+                set({ mode: 'thinking' })
+              }
+            },
+            onAction: (action) => {
+              dispatchSeraClientAction(action)
+            },
+            onSentencePreview: (text) => {
+              set({ previewSubtitle: text })
+            },
+            onComplete: (fullText) => {
+              const updatedHistory: ConversationMessage[] = [
+                ...previousHistory,
+                ...(fullText ? [{ role: 'assistant' as const, text: fullText }] : []),
+              ].slice(-12)
+
+              set({
+                history: updatedHistory,
+                isRequesting: false,
+                mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+              })
+            },
+            onError: () => {
+              set({
+                isRequesting: false,
+                mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+              })
+            },
+          },
+          controller.signal,
+          trigger,
+          undefined,
+          undefined,
+          undefined,
+          lyricsReadyTitle,
+        )
+      } catch {
+        // Proactive callouts fail silently so they never interrupt UX
+      } finally {
+        if (activeAbortController === controller) {
+          activeAbortController = null
+        }
+        if (get().isRequesting) {
+          set({
+            isRequesting: false,
+            mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+          })
+        }
+      }
+    },
+
+    reportGameOver: async (result) => {
+      if (activeAbortController) {
+        activeAbortController.abort()
+      }
+      const controller = new AbortController()
+      activeAbortController = controller
+
+      const previousHistory = get().history
+      const gapMs = Math.min(get().visual.sequenceGapMs, 180)
+
+      set({
+        isRequesting: true,
+        mode: 'thinking',
+        errorMessage: null,
+        previewSubtitle: null,
+        lastUserActivityAt: Date.now(),
       })
 
       try {
@@ -219,10 +393,11 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
             },
           },
           controller.signal,
-          trigger,
+          'game_over',
+          result,
         )
       } catch {
-        // Proactive callouts fail silently so they never interrupt UX
+        // Ignore abort / transient errors on game-over voice commentary
       } finally {
         if (activeAbortController === controller) {
           activeAbortController = null
@@ -252,3 +427,5 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
     sampleVoice: () => askSeraUseCase.sampleVoice(),
   }
 })
+
+registerGameOverReporter((result) => useAvatarStore.getState().reportGameOver(result))

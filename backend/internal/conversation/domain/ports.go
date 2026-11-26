@@ -8,7 +8,12 @@ type LLMGatewayPort interface {
 		prompt Prompt,
 		history []HistoryMessage,
 		awareness VisualAwareness,
+		gameState LiveGameState,
+		includeGamePrompt bool,
+		includeMusicPrompt bool,
+		tools ToolExecutorPort,
 		onToken func(delta string) error,
+		onAction func(action ClientAction) error,
 	) error
 }
 
@@ -27,4 +32,10 @@ type SpeechSynthesizerPort interface {
 // without coupling the conversation domain to the perception infrastructure.
 type VisualContextProviderPort interface {
 	CurrentAwareness(ctx context.Context) VisualAwareness
+}
+
+// LeaderboardSummaryProviderPort supplies compact top standings for live mid-game replies
+// without requiring an extra tool-call round-trip.
+type LeaderboardSummaryProviderPort interface {
+	TopStandings(ctx context.Context, gameID string, limit int) []LeaderboardEntrySummary
 }

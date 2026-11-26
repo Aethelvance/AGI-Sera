@@ -2,6 +2,9 @@ attribute float aClusterIndex;
 attribute vec3 aSeed;
 attribute float aScale;
 attribute float aDensity;
+attribute vec3 aGamePos;
+attribute vec3 aGameColor;
+attribute vec2 aGameMeta;
 
 uniform float uTime;
 uniform float uFlowTime;
@@ -11,6 +14,9 @@ uniform float uTurbulence;
 uniform float uBreathingAmplitude;
 uniform float uPulseSpeed;
 uniform float uBaseSize;
+uniform float uGameBlend;
+uniform float uPartyBlend;
+uniform float uPartyExit;
 
 uniform float uVoiceLevel;
 uniform float uVoiceLow;
@@ -33,6 +39,11 @@ varying float vPulse;
 varying float vDepthAlpha;
 varying float vColorHeat;
 varying float vPeakEnergy;
+varying vec3 vGameColor;
+varying float vGameAlpha;
+varying float vGameBlend;
+varying vec3 vPartyColor;
+varying float vPartyBlend;
 
 // Ashima 3D Simplex Noise for volumetric organic displacement
 vec4 permute(vec4 x) {
@@ -198,15 +209,18 @@ void main() {
   float dynamicTurbulence =
     uTurbulence * (1.0 + uVoiceLevel * 1.1 + uVoiceMid * 0.45 + uThinking * 0.42);
 
-  vec3 pos =
+  vec3 cloudPos =
     basePos * breathScale +
     radialDir * (vocalRipple + harmonicOffset) +
     flow * (dynamicTurbulence * flowWeight) +
     microDrift +
     sparkPop;
 
+  float smoothGame = smoothstep(0.0, 1.0, clamp(uGameBlend, 0.0, 1.0));
+  vec3 pos = mix(cloudPos, aGamePos, smoothGame);
+
   // Traveling synaptic light wave + river current shimmer + pure-white neural node flashes
-  float idleWave = sin(dot(pos, vec3(0.75, 0.55, 0.45)) * 1.6 - uTime * uPulseSpeed);
+  float idleWave = sin(dot(cloudPos, vec3(0.75, 0.55, 0.45)) * 1.6 - uTime * uPulseSpeed);
   float idleFlash = smoothstep(0.35, 1.0, idleWave);
   float riverShimmer = smoothstep(0.25, 0.98, riverWave) * uThinking * 0.28 * aDensity;
   float vocalCrest = smoothstep(-0.1, 0.95, acousticWave) * (uVoiceMid * 0.52 + uVoiceLevel * 0.28);
@@ -230,6 +244,20 @@ void main() {
   );
   vColorHeat = clamp(rawHeat * uColorEnergy * uColorMix, 0.0, 1.0);
   vPeakEnergy = clamp((uVoiceLevel * 0.65 + vocalCrest * 0.7 + highSparkle * 0.5) * aDensity, 0.0, 1.0);
+  vGameColor = aGameColor;
+  vGameAlpha = aGameMeta.y;
+  vGameBlend = smoothGame;
+
+  // Dynamic 3D Party Aurora palette (electric cyan, magenta, violet, solar gold) flowing with beat
+  float auroraPhase =
+    dot(cloudPos, vec3(0.75, 0.95, 0.55)) +
+    uTime * (1.25 + uVoiceMid * 1.4) +
+    aSeed.x * 0.55;
+  vec3 neonWave = 0.55 + 0.48 * cos(auroraPhase + vec3(0.0, 2.094, 4.188));
+  // Boost vibrant neon saturation and shift cleanly toward white during 🙌 exit hold
+  neonWave = pow(clamp(neonWave, 0.0, 1.0), vec3(0.82)) * (1.15 + uVoiceLow * 0.45 + uVoiceHigh * 0.35);
+  vPartyColor = mix(neonWave, vec3(1.25), clamp(uPartyExit, 0.0, 1.0));
+  vPartyBlend = clamp(uPartyBlend, 0.0, 1.0);
 
   vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
   float depth = max(0.5, -mvPosition.z);
@@ -239,13 +267,16 @@ void main() {
   float cameraDist = length(cameraPosition);
   float relativeDepth = (depth - (cameraDist - 2.2)) / 4.4;
   float farFade = clamp(1.12 - relativeDepth * 0.62, 0.32, 1.0);
-  vDepthAlpha = nearFade * farFade;
+  vDepthAlpha = mix(nearFade * farFade, 1.0, smoothGame);
 
   float vocalSizeBoost =
     1.0 + uVoiceLevel * 0.22 + uVoiceHigh * 0.14 * aSeed.z + innerSparkMask * uColorEnergy * 0.18;
   float nodeSizeBoost = 1.0 + nodeFlash * 0.42;
-  float pointSize =
+  float cloudPointSize =
     uBaseSize * aScale * vocalSizeBoost * nodeSizeBoost * uPixelRatio * (1.0 / max(1.6, depth));
-  gl_PointSize = clamp(pointSize, 1.45 * uPixelRatio, 23.0);
+  float gamePointSize =
+    uBaseSize * 1.18 * max(0.01, aGameMeta.x) * uPixelRatio * (1.0 / max(1.8, depth));
+  float pointSize = mix(cloudPointSize, gamePointSize, smoothGame);
+  gl_PointSize = clamp(pointSize, smoothGame > 0.5 && aGameMeta.y <= 0.001 ? 0.0 : 1.45 * uPixelRatio, 23.0);
   gl_Position = projectionMatrix * mvPosition;
 }

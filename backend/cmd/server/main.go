@@ -15,8 +15,15 @@ import (
 	httpadapter "agi-sera/backend/internal/conversation/infrastructure/http"
 	"agi-sera/backend/internal/conversation/infrastructure/llm"
 	"agi-sera/backend/internal/conversation/infrastructure/tts"
+	lbapp "agi-sera/backend/internal/leaderboard/application"
+	lbstorage "agi-sera/backend/internal/leaderboard/infrastructure/storage"
+	musicapp "agi-sera/backend/internal/music/application"
+	musiclyrics "agi-sera/backend/internal/music/infrastructure/lyrics"
+	musicstorage "agi-sera/backend/internal/music/infrastructure/storage"
+	"agi-sera/backend/internal/music/infrastructure/ytdlp"
 	perceptionapp "agi-sera/backend/internal/perception/application"
 	visionworker "agi-sera/backend/internal/perception/infrastructure/worker"
+	"agi-sera/backend/internal/tools"
 	turnapp "agi-sera/backend/internal/turngate/application"
 	turndomain "agi-sera/backend/internal/turngate/domain"
 	"agi-sera/backend/internal/turngate/infrastructure/jev"
@@ -71,6 +78,31 @@ func (b perceptionToConversationBridge) CurrentAwareness(ctx context.Context) do
 	return awareness
 }
 
+// leaderboardToConversationBridge exposes read-only Top standings to conversation prompts
+// so Sera can answer mid-game record questions without invoking a tool round-trip.
+type leaderboardToConversationBridge struct {
+	leaderboard *lbapp.ManageLeaderboardUseCase
+}
+
+func (b leaderboardToConversationBridge) TopStandings(ctx context.Context, gameID string, limit int) []domain.LeaderboardEntrySummary {
+	if b.leaderboard == nil {
+		return nil
+	}
+	entries, err := b.leaderboard.GetTopByGame(ctx, gameID, limit)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	out := make([]domain.LeaderboardEntrySummary, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, domain.LeaderboardEntrySummary{
+			PlayerName: e.PlayerName,
+			Score:      e.Score,
+			Wave:       e.Wave,
+		})
+	}
+	return out
+}
+
 func main() {
 	cfg, err := config.Load(".env")
 	if err != nil {
@@ -83,9 +115,31 @@ func main() {
 	jevClient := jev.NewClient(cfg.TypeSafeAPIKey)
 
 	var judgePort turndomain.TurnJudgePort
+	var gameRouterPort domain.GameRouterPort
 	if jevClient.Configured() {
 		judgePort = jevClient
+		gameRouterPort = jevClient
 	}
+
+	leaderboardRepo, err := lbstorage.NewJSONLeaderboardRepository("data/leaderboard.json")
+	if err != nil {
+		log.Fatalf("[agi-sera-backend] leaderboard storage error: %v", err)
+	}
+	leaderboardUseCase := lbapp.NewManageLeaderboardUseCase(leaderboardRepo)
+
+	musicRepo, err := musicstorage.NewJSONLibraryRepository("data/music")
+	if err != nil {
+		log.Fatalf("[agi-sera-backend] music storage error: %v", err)
+	}
+	spotifyCatalogDir := os.Getenv("SPOTIFY_ULTIMATE_STORAGE_DIR")
+	if spotifyCatalogDir == "" {
+		spotifyCatalogDir = "/home/aethelvance/Projects/Spicetify/CustomApps/SpotifyUltimate/storage"
+	}
+	spotifyCatalog := musicstorage.NewSpotifyUltimateCatalog(spotifyCatalogDir)
+	lyricsProvider := musiclyrics.NewMultiSourceLyricsProvider(cfg.STTURL)
+	musicUseCase := musicapp.NewManageMusicUseCase(musicRepo, ytdlp.NewDownloader(), spotifyCatalog, lyricsProvider)
+
+	toolRegistry := tools.NewRegistry(leaderboardUseCase, musicUseCase)
 
 	visionUseCase := perceptionapp.NewObserveVisionUseCase(visionClient)
 	askUseCase := application.NewAskSeraUseCase(
@@ -97,6 +151,9 @@ func main() {
 			Speed: cfg.TTSSpeed,
 		},
 		perceptionToConversationBridge{vision: visionUseCase},
+		toolRegistry,
+		leaderboardToConversationBridge{leaderboard: leaderboardUseCase},
+		gameRouterPort,
 	)
 	turnGateUseCase := turnapp.NewEvaluateTurnUseCase(judgePort)
 
@@ -105,6 +162,8 @@ func main() {
 		ttsClient,
 		visionUseCase,
 		turnGateUseCase,
+		leaderboardUseCase,
+		musicUseCase,
 		cfg.STTURL,
 		jevClient.Configured(),
 		cfg.CORSOrigin,

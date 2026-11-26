@@ -64,7 +64,7 @@ func (uc *EvaluateTurnUseCase) Execute(
 	}
 
 	if input.AssistantIsSpeaking || input.AssistantRecentlySpoke {
-		if isLikelyEcho(normalized, normalizeWords(input.AssistantCurrentUtterance)) {
+		if IsLikelyAssistantEcho(cleaned, input.AssistantCurrentUtterance, input.LastAssistantMessage) {
 			return codeVeto(cleaned, "assistant_echo_overlap")
 		}
 	}
@@ -268,11 +268,36 @@ func mentionsSera(words []string) bool {
 	return false
 }
 
+// IsLikelyAssistantEcho returns true when transcribed mic text overlaps significantly
+// with what Sera is currently speaking or just spoke (speaker bleed / acoustic echo).
+func IsLikelyAssistantEcho(userText, currentUtterance, lastAssistantMessage string) bool {
+	userNorm := normalizeWords(userText)
+	if userNorm == "" {
+		return false
+	}
+	if isLikelyEcho(userNorm, normalizeWords(currentUtterance)) {
+		return true
+	}
+	if isLikelyEcho(userNorm, normalizeWords(lastAssistantMessage)) {
+		return true
+	}
+	return false
+}
+
+// IsExplicitBargeInWord reports whether a single-word partial is a wake/stop command worth showing immediately.
+func IsExplicitBargeInWord(text string) bool {
+	words := strings.Fields(normalizeWords(text))
+	if len(words) == 0 {
+		return false
+	}
+	return isExplicitStopWord(words[0]) || mentionsSera(words)
+}
+
 func isLikelyEcho(userNorm, assistantNorm string) bool {
 	if userNorm == "" || assistantNorm == "" {
 		return false
 	}
-	if strings.Contains(assistantNorm, userNorm) && len(userNorm) >= 6 {
+	if strings.Contains(assistantNorm, userNorm) && len(userNorm) >= 4 {
 		return true
 	}
 	uWords := strings.Fields(userNorm)
@@ -302,7 +327,7 @@ func isLikelyEcho(userNorm, assistantNorm string) bool {
 	if meaningful == 0 {
 		return false
 	}
-	return float64(matches)/float64(meaningful) >= 0.65
+	return float64(matches)/float64(meaningful) >= 0.55
 }
 
 func normalizeWords(text string) string {

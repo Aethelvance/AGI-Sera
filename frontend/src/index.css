@@ -4,6 +4,13 @@
   color-scheme: dark;
   background-color: #000000;
   color: #f4f6fa;
+  --target-size: 24px;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+  }
 }
 
 html,
@@ -13,6 +20,201 @@ body,
   height: 100dvh;
   margin: 0;
   padding: 0;
-  overflow: hidden;
   background-color: #000000;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html {
+  scroll-padding-bottom: calc(4.5rem + env(safe-area-inset-bottom, 0px));
+}
+
+body {
+  overflow-wrap: break-word;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p,
+li {
+  text-wrap: pretty;
+}
+
+img,
+video {
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+:where(button, input:not([type="checkbox"], [type="radio"]), [role="button"]) {
+  min-block-size: var(--target-size);
+  min-inline-size: var(--target-size);
+}
+
+/* Hourglass isotipo loader animation (GPU-composited rotate) */
+@keyframes sera-hourglass-flip {
+  0% {
+    rotate: 0deg;
+  }
+  42% {
+    rotate: 180deg;
+  }
+  52% {
+    rotate: 180deg;
+  }
+  92% {
+    rotate: 360deg;
+  }
+  100% {
+    rotate: 360deg;
+  }
+}
+
+@keyframes sera-spin-linear {
+  to {
+    rotate: 1turn;
+  }
+}
+
+.sera-hourglass-loader {
+  --sera-hourglass-duration: 2.2s;
+  animation: sera-hourglass-flip var(--sera-hourglass-duration) cubic-bezier(0.65, 0, 0.35, 1) infinite;
+  will-change: rotate;
+}
+
+.sera-hourglass-spin {
+  --sera-hourglass-duration: 1.8s;
+  animation: sera-hourglass-flip var(--sera-hourglass-duration) cubic-bezier(0.65, 0, 0.35, 1) infinite;
+  will-change: rotate;
+}
+
+/* Accessible indeterminate <progress> ring framing the hourglass isotipo */
+@property --sera-arc-start {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --sera-arc-end {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@property --sera-ring-dash-animation {
+  syntax: "*";
+  inherits: false;
+  initial-value: , sera-ring-dash 2.8s ease-in-out infinite;
+}
+
+@keyframes sera-ring-dash {
+  from {
+    --sera-arc-start: 0deg;
+    --sera-arc-end: 18deg;
+  }
+  50% {
+    --sera-arc-start: 110deg;
+    --sera-arc-end: 330deg;
+  }
+  to {
+    --sera-arc-start: 360deg;
+    --sera-arc-end: 378deg;
+  }
+}
+
+progress.sera-loading-ring:indeterminate::-webkit-progress-bar,
+progress.sera-loading-ring:indeterminate::-webkit-progress-value,
+progress.sera-loading-ring:indeterminate::-moz-progress-bar {
+  display: none;
+  background: none;
+}
+
+progress.sera-loading-ring:indeterminate {
+  --_from: calc(90deg + var(--sera-arc-start, 0deg));
+  --_to: calc(90deg + var(--sera-arc-end, 140deg));
+  --size: 124px;
+  --thickness: 2px;
+  --spinner-color: rgba(255, 255, 255, 0.82);
+  --track-color: rgba(255, 255, 255, 0.09);
+  --spinner-duration: 1.8s;
+  --_used-spinner-duration: var(--spinner-duration);
+
+  position: relative;
+  display: block;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  appearance: none;
+  background: conic-gradient(
+      from var(--_from),
+      var(--spinner-color) calc(var(--_to) - var(--_from)),
+      transparent 0
+    )
+    var(--track-color);
+
+  @supports (background-clip: border-area) {
+    background-clip: border-area;
+    border: var(--thickness) solid transparent;
+    background-origin: border-box;
+  }
+
+  @supports not (background-clip: border-area) {
+    --clip-boundary: calc(100% - var(--thickness));
+    mask-image: radial-gradient(
+      farthest-side,
+      transparent var(--clip-boundary),
+      black var(--clip-boundary)
+    );
+    border: 0;
+  }
+
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+    --spinner-color: CanvasText;
+    --track-color: Canvas;
+  }
+
+  animation:
+    sera-spin-linear var(--_used-spinner-duration) linear infinite
+    var(--sera-ring-dash-animation, );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sera-hourglass-loader,
+  .sera-hourglass-spin {
+    animation: sera-spin-linear 6s linear infinite;
+  }
+
+  progress.sera-loading-ring:indeterminate {
+    --_used-spinner-duration: 6s;
+    --sera-ring-dash-animation: ;
+    --sera-arc-end: 158deg;
+  }
+}
+
+/* Styled determinate download progress bar for "Preparando tu música…" */
+progress.sera-download-bar {
+  appearance: none;
+  border: 0;
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+progress.sera-download-bar::-webkit-progress-bar {
+  background-color: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+
+progress.sera-download-bar::-webkit-progress-value {
+  background: linear-gradient(90deg, #ffffff, #ff1f4b);
+  border-radius: 9999px;
+  transition: width 240ms ease-out;
+}
+
+progress.sera-download-bar::-moz-progress-bar {
+  background: linear-gradient(90deg, #ffffff, #ff1f4b);
+  border-radius: 9999px;
 }

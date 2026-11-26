@@ -61,6 +61,7 @@ type StreamEventType string
 
 const (
 	EventThinking StreamEventType = "thinking"
+	EventAction   StreamEventType = "action"
 	EventSentence StreamEventType = "sentence"
 	EventAudio    StreamEventType = "audio"
 	EventDone     StreamEventType = "done"
@@ -79,5 +80,6 @@ type StreamEvent struct {
 	SynthMs         float64         `json:"synthMs,omitempty"`
 	VoiceID         string          `json:"voiceId,omitempty"`
 	FullText        string          `json:"fullText,omitempty"`
+	Action          *ClientAction   `json:"action,omitempty"`
 	Error           string          `json:"error,omitempty"`
 }

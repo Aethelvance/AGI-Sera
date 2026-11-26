@@ -4,6 +4,26 @@ import { easing } from 'maath'
 import * as THREE from 'three'
 import { GenerateSynapticSwarmUseCase } from '../../application/GenerateSynapticSwarmUseCase'
 import { DEFAULT_SWARM_CONFIG } from '../../domain/SwarmConfig'
+import { InGameParticleOverlay } from '../../../game/domain/InGameParticleOverlay'
+import {
+  getActiveGameEngine,
+  readFallbackShipTargets,
+  registerSwarmSeedPositions,
+} from '../../../game/infrastructure/state/gameRuntime'
+import { useGameStore } from '../../../game/infrastructure/state/useGameStore'
+import { readMusicAudioSample } from '../../../music/infrastructure/audio/musicAudioBridge'
+import {
+  getKaraokeEngine,
+  getMusicPlaybackTimeMs,
+  getPartyExitProgress,
+  useMusicStore,
+} from '../../../music/infrastructure/state/useMusicStore'
+import { particleHologram } from '../../../particles/infrastructure/ParticleHologramEngine'
+import {
+  readDualPinchState,
+  readPrimaryHandState,
+  readTankControlState,
+} from '../../../vision/infrastructure/state/gestureBridge'
 import { useAvatarStore } from '../state/useAvatarStore'
 import arcFragmentShader from './shaders/synapticArcs.frag'
 import arcVertexShader from './shaders/synapticArcs.vert'
@@ -26,6 +46,7 @@ export function SynapticSwarmPoints() {
   const arcMeshRef = useRef<THREE.Mesh>(null)
   const arcMaterialRef = useRef<THREE.ShaderMaterial>(null)
   const arcEngineRef = useRef<SynapticArcEngine | null>(null)
+  const inGameOverlayRef = useRef<InGameParticleOverlay>(new InGameParticleOverlay())
 
   const dynamicsRef = useRef({
     level: 0,
@@ -48,11 +69,22 @@ export function SynapticSwarmPoints() {
 
   const pointsGeometry = useMemo(() => {
     const buffer = new THREE.BufferGeometry()
+    const count = DEFAULT_SWARM_CONFIG.particleCount
+    const gamePosAttr = new THREE.BufferAttribute(new Float32Array(count * 3), 3)
+    const gameColAttr = new THREE.BufferAttribute(new Float32Array(count * 3), 3)
+    const gameMetaAttr = new THREE.BufferAttribute(new Float32Array(count * 2), 2)
+    gamePosAttr.setUsage(THREE.DynamicDrawUsage)
+    gameColAttr.setUsage(THREE.DynamicDrawUsage)
+    gameMetaAttr.setUsage(THREE.DynamicDrawUsage)
+
     buffer.setAttribute('position', new THREE.BufferAttribute(swarmField.positions, 3))
     buffer.setAttribute('aClusterIndex', new THREE.BufferAttribute(swarmField.clusterIndices, 1))
     buffer.setAttribute('aSeed', new THREE.BufferAttribute(swarmField.seeds, 3))
     buffer.setAttribute('aScale', new THREE.BufferAttribute(swarmField.scales, 1))
     buffer.setAttribute('aDensity', new THREE.BufferAttribute(swarmField.densities, 1))
+    buffer.setAttribute('aGamePos', gamePosAttr)
+    buffer.setAttribute('aGameColor', gameColAttr)
+    buffer.setAttribute('aGameMeta', gameMetaAttr)
     buffer.computeBoundingSphere()
 
     return buffer
@@ -85,6 +117,9 @@ export function SynapticSwarmPoints() {
       uBreathingAmplitude: { value: motion.breathingAmplitude },
       uPulseSpeed: { value: motion.pulseSpeed },
       uBaseSize: { value: motion.pointBaseSize },
+      uGameBlend: { value: 0 },
+      uPartyBlend: { value: 0 },
+      uPartyExit: { value: 0 },
       uVoiceLevel: { value: 0 },
       uVoiceLow: { value: 0 },
       uVoiceMid: { value: 0 },
@@ -113,6 +148,7 @@ export function SynapticSwarmPoints() {
   }, [])
 
   useEffect(() => {
+    registerSwarmSeedPositions(swarmField.positions)
     arcEngineRef.current = new SynapticArcEngine(swarmField)
     return () => {
       arcEngineRef.current = null
@@ -138,6 +174,7 @@ export function SynapticSwarmPoints() {
 
     const isPlayingAudio = stream.status === 'playing'
     const isThinking = !isPlayingAudio && (mode === 'thinking' || isRequesting)
+    const music = readMusicAudioSample(safeDelta)
 
     if (signal.isSpeaking) {
       if (d.silenceElapsed >= INHALE_REARM_SILENCE_SECONDS) {
@@ -159,21 +196,38 @@ export function SynapticSwarmPoints() {
       inhalePulse = Math.sin(progress * Math.PI)
     }
 
-    const levelSmooth = signal.amplitude > d.level ? 0.055 : 0.17
-    const bandSmooth = signal.midBand > d.mid ? 0.065 : 0.18
-    const thinkingSmooth = isThinking ? 0.15 : 0.22
-    easing.damp(d, 'level', signal.amplitude, levelSmooth, safeDelta)
-    easing.damp(d, 'low', signal.lowBand, bandSmooth, safeDelta)
-    easing.damp(d, 'mid', signal.midBand, bandSmooth, safeDelta)
-    easing.damp(d, 'high', signal.highBand, 0.075, safeDelta)
-    easing.damp(d, 'thinking', isThinking ? 1 : 0, thinkingSmooth, safeDelta)
-
     // Keep thinking 100% pure white (zero crimson tint) so it never looks like speaking
     const isActivelySpeaking =
       isPlayingAudio && d.silenceElapsed < SPEAKING_HANGOVER_SECONDS
+
+    // When Sera is NOT speaking, let background music gently breathe the swarm (Ambient)
+    // or drive a full 3-band 3D particle visualizer (Modo Música + clap flash!).
+    let targetAmp = signal.amplitude
+    let targetLow = signal.lowBand
+    let targetMid = signal.midBand
+    let targetHigh = signal.highBand
+    if (!isActivelySpeaking && !isThinking && (music.active || music.clapPulse > 0.01)) {
+      const weight = music.musicMode ? 0.92 : 0.24
+      targetAmp = Math.min(1, Math.max(targetAmp, music.rms * weight + music.clapPulse * 0.75))
+      targetLow = Math.min(1, Math.max(targetLow, music.bass * weight + music.clapPulse * 0.4))
+      targetMid = Math.min(1, Math.max(targetMid, music.mid * weight + music.clapPulse * 0.5))
+      targetHigh = Math.min(1, Math.max(targetHigh, music.treble * weight + music.clapPulse * 0.8))
+    }
+
+    const levelSmooth = targetAmp > d.level ? 0.055 : 0.17
+    const bandSmooth = targetMid > d.mid ? 0.065 : 0.18
+    const thinkingSmooth = isThinking ? 0.15 : 0.22
+    easing.damp(d, 'level', targetAmp, levelSmooth, safeDelta)
+    easing.damp(d, 'low', targetLow, bandSmooth, safeDelta)
+    easing.damp(d, 'mid', targetMid, bandSmooth, safeDelta)
+    easing.damp(d, 'high', targetHigh, 0.075, safeDelta)
+    easing.damp(d, 'thinking', isThinking ? 1 : 0, thinkingSmooth, safeDelta)
+
     const targetColorEnergy = isActivelySpeaking
       ? Math.min(1, 0.55 + d.level * 0.65 + d.mid * 0.25)
-      : 0
+      : music.active && music.musicMode && !isThinking
+        ? Math.min(0.62, music.bass * 0.58 + music.mid * 0.22)
+        : 0
     const colorSmooth = targetColorEnergy > d.colorEnergy ? 0.14 : 0.36
     easing.damp(d, 'colorEnergy', targetColorEnergy, colorSmooth, safeDelta)
 
@@ -211,34 +265,139 @@ export function SynapticSwarmPoints() {
     ;(shader.uniforms.uCoreColor.value as THREE.Color).set(visual.speakingCoreColor)
     ;(shader.uniforms.uAccentColor.value as THREE.Color).set(visual.speakingAccentColor)
 
+    // Step active 14k-particle mode (Priority: Mini-Game > 3D Particle Hologram > 3D Karaoke > Synaptic Cloud)
+    const activeGame = getActiveGameEngine()
+    const gameActive = activeGame.isActive()
+    const hologramActive = !gameActive && particleHologram.isActive()
+    const karaoke = getKaraokeEngine()
+    const partyActive = music.musicMode && !gameActive
+    const exitProgress = partyActive ? getPartyExitProgress() : 0
+    const karaokeActive =
+      partyActive && !hologramActive && (karaoke.hasLyrics() || karaoke.getVisualBlend() > 0.002)
+
+    const currentPartyBlend = shader.uniforms.uPartyBlend.value as number
+    const targetPartyBlend = partyActive && !isActivelySpeaking ? 1 : 0
+    const nextPartyBlend =
+      currentPartyBlend + (targetPartyBlend - currentPartyBlend) * Math.min(1, safeDelta * 4.5)
+    shader.uniforms.uPartyBlend.value = Math.abs(nextPartyBlend) < 0.001 ? 0 : nextPartyBlend
+    shader.uniforms.uPartyExit.value = exitProgress
+
+    if (gameActive) {
+      const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
+      const gameColAttr = pointsGeometry.getAttribute('aGameColor') as THREE.BufferAttribute
+      const gameMetaAttr = pointsGeometry.getAttribute('aGameMeta') as THREE.BufferAttribute
+      const posArr = gamePosAttr.array as Float32Array
+      const colArr = gameColAttr.array as Float32Array
+      const metaArr = gameMetaAttr.array as Float32Array
+      activeGame.step(
+        safeDelta,
+        {
+          dualPinch: readDualPinchState(),
+          primaryHand: readPrimaryHandState(),
+          tankControl: readTankControlState(),
+          fallback: readFallbackShipTargets(),
+        },
+        posArr,
+        colArr,
+        metaArr,
+      )
+      useGameStore.getState().syncHudFromEngine()
+      const liveHud = useGameStore.getState().hud
+      if (liveHud.phase === 'playing') {
+        inGameOverlayRef.current.apply(safeDelta, liveHud.score, liveHud.lives, posArr, colArr, metaArr)
+      } else {
+        inGameOverlayRef.current.reset()
+      }
+      gamePosAttr.needsUpdate = true
+      gameColAttr.needsUpdate = true
+      gameMetaAttr.needsUpdate = true
+    } else {
+      inGameOverlayRef.current.reset()
+      if (hologramActive) {
+        const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
+        const gameColAttr = pointsGeometry.getAttribute('aGameColor') as THREE.BufferAttribute
+        const gameMetaAttr = pointsGeometry.getAttribute('aGameMeta') as THREE.BufferAttribute
+        particleHologram.step(
+          safeDelta,
+          isActivelySpeaking || isThinking,
+          music.bass,
+          gamePosAttr.array as Float32Array,
+          gameColAttr.array as Float32Array,
+          gameMetaAttr.array as Float32Array,
+        )
+        if (particleHologram.getVisualBlend() > 0.002) {
+          gamePosAttr.needsUpdate = true
+          gameColAttr.needsUpdate = true
+          gameMetaAttr.needsUpdate = true
+        }
+      } else if (karaokeActive) {
+        const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
+        const gameColAttr = pointsGeometry.getAttribute('aGameColor') as THREE.BufferAttribute
+        const gameMetaAttr = pointsGeometry.getAttribute('aGameMeta') as THREE.BufferAttribute
+        karaoke.step(
+          safeDelta,
+          getMusicPlaybackTimeMs(),
+          music.bass,
+          music.mid,
+          music.treble,
+          exitProgress,
+          gamePosAttr.array as Float32Array,
+          gameColAttr.array as Float32Array,
+          gameMetaAttr.array as Float32Array,
+        )
+        if (karaoke.getVisualBlend() > 0.002) {
+          gamePosAttr.needsUpdate = true
+          gameColAttr.needsUpdate = true
+          gameMetaAttr.needsUpdate = true
+        }
+        useMusicStore.getState().syncKaraokePreview(karaoke.getPreview())
+      }
+    }
+
+    const targetGameBlend = gameActive
+      ? activeGame.getVisualBlend()
+      : hologramActive
+        ? particleHologram.getVisualBlend()
+        : karaokeActive
+          ? karaoke.getVisualBlend()
+          : 0
+    const currentGameBlend = shader.uniforms.uGameBlend.value as number
+    const nextGameBlend =
+      currentGameBlend + (targetGameBlend - currentGameBlend) * Math.min(1, safeDelta * 9.0)
+    shader.uniforms.uGameBlend.value = Math.abs(nextGameBlend) < 0.001 ? 0 : nextGameBlend
+
     // Step the organic electric lightning engine & sync illuminated cluster flares into the cloud
     const engine = arcEngineRef.current
     const arcMesh = arcMeshRef.current
     if (engine && arcMesh) {
-      const arcGeo = arcMesh.geometry
-      const posAttr = arcGeo.getAttribute('position') as THREE.BufferAttribute
-      const tanAttr = arcGeo.getAttribute('aTangent') as THREE.BufferAttribute
-      const metaAttr = arcGeo.getAttribute('aArcMeta') as THREE.BufferAttribute
+      if (nextGameBlend > 0.08) {
+        arcMesh.visible = false
+      } else {
+        const arcGeo = arcMesh.geometry
+        const posAttr = arcGeo.getAttribute('position') as THREE.BufferAttribute
+        const tanAttr = arcGeo.getAttribute('aTangent') as THREE.BufferAttribute
+        const metaAttr = arcGeo.getAttribute('aArcMeta') as THREE.BufferAttribute
 
-      const hasArcs = engine.step(
-        safeDelta,
-        nextTime,
-        motion.breathingAmplitude,
-        isThinking,
-        d.thinking,
-        posAttr.array as Float32Array,
-        tanAttr.array as Float32Array,
-        metaAttr.array as Float32Array,
-      )
+        const hasArcs = engine.step(
+          safeDelta,
+          nextTime,
+          motion.breathingAmplitude,
+          isThinking,
+          d.thinking,
+          posAttr.array as Float32Array,
+          tanAttr.array as Float32Array,
+          metaAttr.array as Float32Array,
+        )
 
-      arcMesh.visible = hasArcs
-      if (hasArcs) {
-        posAttr.needsUpdate = true
-        tanAttr.needsUpdate = true
-        metaAttr.needsUpdate = true
+        arcMesh.visible = hasArcs
+        if (hasArcs) {
+          posAttr.needsUpdate = true
+          tanAttr.needsUpdate = true
+          metaAttr.needsUpdate = true
+        }
+
+        ;(shader.uniforms.uNodeActivity.value as Float32Array).set(engine.nodeActivity)
       }
-
-      ;(shader.uniforms.uNodeActivity.value as Float32Array).set(engine.nodeActivity)
     }
 
     if (arcMaterialRef.current) {
@@ -246,11 +405,18 @@ export function SynapticSwarmPoints() {
     }
 
     if (groupRef.current) {
-      // Gentle energized rotation so cloud + electric arcs rotate in exact lockstep without feeling like a spinner
-      const baseSpin = 0.045 + d.thinking * 0.048
-      groupRef.current.rotation.y += safeDelta * (baseSpin + d.level * 0.12 + d.colorEnergy * 0.03)
-      groupRef.current.rotation.x =
-        Math.sin(nextTime * 0.16) * (0.06 + d.low * 0.045 + d.thinking * 0.025)
+      if (nextGameBlend > 0.02) {
+        // Lock arena & 3D particle score squarely facing the player camera
+        const levelRate = 1 - Math.exp(-8.5 * safeDelta)
+        groupRef.current.rotation.y += (0 - groupRef.current.rotation.y) * levelRate
+        groupRef.current.rotation.x += (0 - groupRef.current.rotation.x) * levelRate
+      } else {
+        // Gentle energized rotation so cloud + electric arcs rotate in exact lockstep without feeling like a spinner
+        const baseSpin = 0.045 + d.thinking * 0.048
+        groupRef.current.rotation.y += safeDelta * (baseSpin + d.level * 0.12 + d.colorEnergy * 0.03)
+        groupRef.current.rotation.x =
+          Math.sin(nextTime * 0.16) * (0.06 + d.low * 0.045 + d.thinking * 0.025)
+      }
     }
   })
 

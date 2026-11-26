@@ -1,5 +1,4 @@
 import { useEffect, useId, useRef } from 'react'
-import type { ActiveGestureMode } from '../../domain/HandGesture'
 import { BrowserHandGestureTracker } from '../mediapipe/BrowserHandGestureTracker'
 import { useVisionStore } from '../state/useVisionStore'
 
@@ -22,19 +21,6 @@ function formatGazeLabel(lookingAtCamera: boolean, direction: string, personPres
   }
 }
 
-function formatGestureBadge(mode: ActiveGestureMode): string | null {
-  switch (mode) {
-    case 'orbit':
-      return 'Girando · Pinza'
-    case 'zoom_v':
-      return 'Zoom · V'
-    case 'zoom_two_hands':
-      return 'Zoom · 2 manos'
-    default:
-      return null
-  }
-}
-
 function capitalize(text: string): string {
   if (!text) return text
   return text.charAt(0).toUpperCase() + text.slice(1)
@@ -50,13 +36,13 @@ export function VisionStreamerOverlay() {
   const showOverlay = useVisionStore((s) => s.showOverlay)
   const gesturesEnabled = useVisionStore((s) => s.gesturesEnabled)
   const proactiveEnabled = useVisionStore((s) => s.proactiveEnabled)
-  const activeGesture = useVisionStore((s) => s.activeGesture)
   const cameraStatus = useVisionStore((s) => s.cameraStatus)
   const cameraError = useVisionStore((s) => s.cameraError)
   const workerConnected = useVisionStore((s) => s.workerConnected)
   const mediaStream = useVisionStore((s) => s.mediaStream)
   const perception = useVisionStore((s) => s.perception)
   const togglePreview = useVisionStore((s) => s.togglePreview)
+  const setPreviewOpen = useVisionStore((s) => s.setPreviewOpen)
   const requestCamera = useVisionStore((s) => s.requestCamera)
   const stopCamera = useVisionStore((s) => s.stopCamera)
   const toggleOverlay = useVisionStore((s) => s.toggleOverlay)
@@ -216,56 +202,24 @@ export function VisionStreamerOverlay() {
     ...perception.holding.left.map((item) => ({ side: 'Izq', ...item })),
   ]
 
-  const gestureBadge = formatGestureBadge(activeGesture)
   const { overlay } = perception
 
   return (
     <aside
       aria-label="Percepción visual"
-      className="pointer-events-none fixed top-5 right-5 z-30 flex flex-col items-end gap-2.5"
+      style={{
+        top: 'max(1rem, env(safe-area-inset-top, 0px))',
+        right: 'max(1rem, env(safe-area-inset-right, 0px))',
+      }}
+      className="pointer-events-none fixed z-30 flex flex-col items-end gap-2.5"
     >
       <canvas ref={canvasRef} className="hidden" aria-hidden="true" />
 
-      <div className="pointer-events-auto flex items-center gap-2">
-        {gestureBadge && (
-          <span
-            aria-live="off"
-            className="rounded-full border border-white/20 bg-white/10 px-2.5 py-1.5 text-[11px] font-medium tracking-wide text-[#F4F6FA] backdrop-blur-md"
-          >
-            {gestureBadge}
-          </span>
-        )}
-        <button
-          type="button"
-          aria-expanded={isPreviewOpen}
-          aria-controls={panelId}
-          onClick={() => void togglePreview()}
-          className="inline-flex min-h-9 min-w-9 items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs font-medium tracking-wide text-[#F4F6FA] backdrop-blur-md transition hover:border-white/20 hover:bg-white/[0.08] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/80"
-        >
-          <span className={`h-2 w-2 rounded-full transition-colors ${statusDotClass}`} aria-hidden="true" />
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.75"
-            className="h-3.5 w-3.5 text-white/80"
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              d="M15 10.5l4.5-2.6a.75.75 0 011.125.65v6.9a.75.75 0 01-1.125.65L15 13.5m-9.75 4.5h7.5A2.25 2.25 0 0015 15.75v-7.5A2.25 2.25 0 0012.75 6h-7.5A2.25 2.25 0 003 8.25v7.5A2.25 2.25 0 005.25 18z"
-            />
-          </svg>
-          <span>Cámara</span>
-        </button>
-      </div>
-
-      {/* Keep panel mounted while stream is active so hiding PiP stays instant */}
+      {/* Keep panel mounted while stream is active so silent camera + gestures run with Zero-HUD! */}
       <div
         id={panelId}
         hidden={!isPreviewOpen}
-        className="pointer-events-auto w-[316px] overflow-hidden rounded-2xl border border-white/10 bg-white/[0.04] shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
+        className="pointer-events-auto w-[min(316px,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-white/10 bg-white/[0.04] shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
       >
         <div className="relative aspect-video w-full bg-[#05060A]">
           <video
@@ -468,6 +422,14 @@ export function VisionStreamerOverlay() {
                 Apagar
               </button>
             )}
+            <button
+              type="button"
+              aria-label="Ocultar vista previa de cámara"
+              onClick={() => void setPreviewOpen(false)}
+              className="inline-flex min-h-7 items-center rounded-full border border-white/15 bg-black/60 px-2 py-1 text-[10px] font-medium text-white/80 backdrop-blur-sm transition hover:border-white/35 hover:text-white"
+            >
+              ✕
+            </button>
           </div>
         </div>
 
@@ -630,7 +592,7 @@ export function VisionStreamerOverlay() {
           </div>
 
           <div className="flex items-center justify-between border-t border-white/8 pt-2 text-[10px] text-[#8A94A6]">
-            <span>Pinza: girar · V / 2 pinzas: zoom</span>
+            <span>Pinza: girar · V: zoom · Juego: 2 pinzas</span>
             <span>Tecla V</span>
           </div>
         </div>

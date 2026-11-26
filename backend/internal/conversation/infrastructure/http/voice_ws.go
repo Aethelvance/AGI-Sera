@@ -67,7 +67,7 @@ func (s *voiceSessionState) snapshot() (bool, string, string, bool) {
 	if recentWindow == "" {
 		recentWindow = s.assistantCurrentUtterance
 	}
-	recentlyStopped := !s.assistantIsSpeaking && !s.lastStoppedAt.IsZero() && time.Since(s.lastStoppedAt) <= 1100*time.Millisecond
+	recentlyStopped := !s.assistantIsSpeaking && !s.lastStoppedAt.IsZero() && time.Since(s.lastStoppedAt) <= 1500*time.Millisecond
 	return s.assistantIsSpeaking, recentWindow, s.lastAssistantMessage, recentlyStopped
 }
 
@@ -171,16 +171,33 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 
 		switch ev.Type {
 		case "speech_start":
-			_ = sendToBrowser(map[string]any{"type": "speech_start"})
+			// While Sera is speaking (or in reverb tail), keep listening in backend for true barge-in
+			// but don't flash "Tú: Escuchando…" on screen from speaker bleed until non-echo words arrive.
+			speaking, _, _, recentlyStopped := session.snapshot()
+			if !speaking && !recentlyStopped {
+				_ = sendToBrowser(map[string]any{"type": "speech_start"})
+			}
 
 		case "partial":
-			if strings.TrimSpace(ev.Text) != "" {
-				_ = sendToBrowser(map[string]any{
-					"type":     "partial",
-					"text":     ev.Text,
-					"speechMs": ev.SpeechMs,
-				})
+			trimmed := strings.TrimSpace(ev.Text)
+			if trimmed == "" {
+				continue
 			}
+			speaking, recentUtterances, lastMsg, recentlyStopped := session.snapshot()
+			if speaking || recentlyStopped {
+				if turnapp.IsLikelyAssistantEcho(trimmed, recentUtterances, lastMsg) {
+					continue
+				}
+				// Ignore stray 1-word bleed fragments unless it's a real stop/wake word ("Sera", "Para")
+				if len(strings.Fields(trimmed)) < 2 && !turnapp.IsExplicitBargeInWord(trimmed) {
+					continue
+				}
+			}
+			_ = sendToBrowser(map[string]any{
+				"type":     "partial",
+				"text":     trimmed,
+				"speechMs": ev.SpeechMs,
+			})
 
 		case "final":
 			text := strings.TrimSpace(ev.Text)

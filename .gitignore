@@ -57,8 +57,9 @@ Thumbs.db
 .agents/skills/
 skills-lock.json
 
-# Local AI / TTS / Vision model weights & worker binaries
+# Local AI / TTS / Vision model weights, runtime data & worker binaries
 backend/models/
 backend/bin/
+backend/data/
 backend/workers/vision/*.pt
 backend/workers/vision/*.ts

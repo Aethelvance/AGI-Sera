@@ -6,17 +6,37 @@ function makeHand(options: {
   cx: number
   cy: number
   pinch?: boolean
+  fist?: boolean
   victory?: boolean
 }): HandLandmarkPoint[] {
-  const { cx, cy, pinch = false, victory = false } = options
+  const { cx, cy, pinch = false, fist = false, victory = false } = options
   const pts: HandLandmarkPoint[] = Array.from({ length: 21 }, () => ({ x: cx, y: cy, z: 0 }))
   // Wrist (0) and Middle MCP (9) define palmSize = 0.15
   pts[0] = { x: cx, y: cy + 0.15, z: 0 }
   pts[9] = { x: cx, y: cy, z: 0 }
 
-  if (pinch) {
+  if (fist) {
+    // All four fingers tightly curled toward wrist
+    pts[4] = { x: cx - 0.02, y: cy + 0.04, z: 0 }
+    pts[6] = { x: cx - 0.04, y: cy - 0.02, z: 0 }
+    pts[8] = { x: cx - 0.03, y: cy + 0.06, z: 0 }
+    pts[10] = { x: cx, y: cy - 0.02, z: 0 }
+    pts[12] = { x: cx, y: cy + 0.06, z: 0 }
+    pts[14] = { x: cx + 0.04, y: cy - 0.02, z: 0 }
+    pts[16] = { x: cx + 0.03, y: cy + 0.06, z: 0 }
+    pts[18] = { x: cx + 0.07, y: cy, z: 0 }
+    pts[20] = { x: cx + 0.06, y: cy + 0.07, z: 0 }
+  } else if (pinch) {
     pts[4] = { x: cx - 0.01, y: cy - 0.08, z: 0 }
+    pts[6] = { x: cx - 0.02, y: cy - 0.03, z: 0 }
     pts[8] = { x: cx + 0.01, y: cy - 0.08, z: 0 }
+    // Keep middle/ring/pinky relaxed/extended so pinch is clearly distinct from fist
+    pts[10] = { x: cx + 0.02, y: cy - 0.04, z: 0 }
+    pts[12] = { x: cx + 0.03, y: cy - 0.14, z: 0 }
+    pts[14] = { x: cx + 0.05, y: cy - 0.03, z: 0 }
+    pts[16] = { x: cx + 0.06, y: cy - 0.12, z: 0 }
+    pts[18] = { x: cx + 0.08, y: cy - 0.01, z: 0 }
+    pts[20] = { x: cx + 0.09, y: cy - 0.09, z: 0 }
   } else if (victory) {
     // Thumb away from index
     pts[4] = { x: cx - 0.09, y: cy + 0.02, z: 0 }
@@ -81,18 +101,81 @@ describe('HandGestureController', () => {
     expect(zoomOut.deltaDolly).toBeLessThan(0)
   })
 
-  it('zooms with two pinched hands spreading apart or coming together', () => {
+  it('maps two pinched hands to independent left and right ship anchors without zooming camera', () => {
     const ctrl = new HandGestureController()
-    ctrl.update([
-      makeHand({ cx: 0.4, cy: 0.5, pinch: true }),
-      makeHand({ cx: 0.6, cy: 0.5, pinch: true }),
-    ])
-
-    const spread = ctrl.update([
-      makeHand({ cx: 0.3, cy: 0.5, pinch: true }),
+    const first = ctrl.update([
+      makeHand({ cx: 0.3, cy: 0.6, pinch: true }),
       makeHand({ cx: 0.7, cy: 0.5, pinch: true }),
     ])
-    expect(spread.mode).toBe('zoom_two_hands')
-    expect(spread.deltaDolly).toBeGreaterThan(0)
+    expect(first.mode).toBe('dual_pinch')
+    expect(first.deltaDolly).toBe(0)
+    expect(first.dualPinch.activeCount).toBe(2)
+    expect(first.dualPinch.left.active).toBe(true)
+    expect(first.dualPinch.right.active).toBe(true)
+    expect(first.dualPinch.left.x).toBeLessThan(first.dualPinch.right.x)
+
+    const moved = ctrl.update([
+      makeHand({ cx: 0.25, cy: 0.45, pinch: true }),
+      makeHand({ cx: 0.78, cy: 0.65, pinch: true }),
+    ])
+    expect(moved.mode).toBe('dual_pinch')
+    expect(moved.deltaDolly).toBe(0)
+    expect(moved.dualPinch.left.x).toBeLessThan(first.dualPinch.left.x)
+    expect(moved.dualPinch.right.x).toBeGreaterThan(first.dualPinch.right.x)
+  })
+
+  it('splits tank controls into pinch-to-move and open-hand/fist-to-aim-and-burst', () => {
+    const ctrl = new HandGestureController()
+    const openAim = ctrl.update([
+      makeHand({ cx: 0.3, cy: 0.6, pinch: true }),
+      makeHand({ cx: 0.75, cy: 0.35 }),
+    ])
+    expect(openAim.tankControl.moveActive).toBe(true)
+    expect(openAim.tankControl.aimActive).toBe(true)
+    expect(openAim.tankControl.burstFist).toBe(false)
+
+    const fistBurst = ctrl.update([
+      makeHand({ cx: 0.3, cy: 0.6, pinch: true }),
+      makeHand({ cx: 0.75, cy: 0.35, fist: true }),
+    ])
+    expect(fistBurst.tankControl.moveActive).toBe(true)
+    expect(fistBurst.tankControl.aimActive).toBe(true)
+    expect(fistBurst.tankControl.burstFist).toBe(true)
+  })
+
+  it('detects two raised open palms for Party Mode exit and palm+pinch DJ crossfade gestures', () => {
+    const ctrl = new HandGestureController()
+
+    const exitCmd = ctrl.update([
+      makeHand({ cx: 0.3, cy: 0.45 }),
+      makeHand({ cx: 0.7, cy: 0.45 }),
+    ])
+    expect(exitCmd.twoPalmsUp.active).toBe(true)
+    expect(exitCmd.djGesture).toBe('none')
+
+    // Left open palm up + right pinch => next track (and does not orbit camera)
+    const nextCmd = ctrl.update([
+      makeHand({ cx: 0.28, cy: 0.45 }),
+      makeHand({ cx: 0.72, cy: 0.48, pinch: true }),
+    ])
+    expect(nextCmd.djGesture).toBe('next')
+    expect(nextCmd.deltaAzimuth).toBe(0)
+
+    // Right open palm up + left pinch => previous track
+    const prevCmd = ctrl.update([
+      makeHand({ cx: 0.28, cy: 0.48, pinch: true }),
+      makeHand({ cx: 0.72, cy: 0.45 }),
+    ])
+    expect(prevCmd.djGesture).toBe('prev')
+    expect(prevCmd.deltaAzimuth).toBe(0)
+
+    // Raised open palm + Victory V moving up => positive djVolumeDelta without zooming camera
+    ctrl.update([makeHand({ cx: 0.28, cy: 0.45 }), makeHand({ cx: 0.72, cy: 0.58, victory: true })])
+    const volUp = ctrl.update([
+      makeHand({ cx: 0.28, cy: 0.45 }),
+      makeHand({ cx: 0.72, cy: 0.44, victory: true }),
+    ])
+    expect(volUp.djVolumeDelta).toBeGreaterThan(0)
+    expect(volUp.deltaDolly).toBe(0)
   })
 })
