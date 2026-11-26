@@ -1,0 +1,82 @@
+import type { AudioStreamListener, AudioStreamPort, AudioStreamSnapshot } from '../domain/AudioStreamPort'
+import type { ConversationMessage, ConversationPort, ProactiveTrigger } from '../domain/ConversationPort'
+import type { VoiceSignal } from '../domain/VoiceSignal'
+
+export interface AskSeraCallbacks {
+  onThinking: () => void
+  onSentencePreview: (text: string) => void
+  onComplete: (fullText: string) => void
+  onError: (message: string) => void
+}
+
+export class AskSeraUseCase {
+  private readonly conversation: ConversationPort
+  private readonly audioStream: AudioStreamPort
+
+  constructor(conversation: ConversationPort, audioStream: AudioStreamPort) {
+    this.conversation = conversation
+    this.audioStream = audioStream
+  }
+
+  async execute(
+    rawPrompt: string,
+    history: readonly ConversationMessage[],
+    gapMs: number,
+    callbacks: AskSeraCallbacks,
+    signal?: AbortSignal,
+    proactiveTrigger?: ProactiveTrigger,
+  ): Promise<void> {
+    const prompt = rawPrompt.trim()
+    if (!prompt && !proactiveTrigger) {
+      return
+    }
+
+    await this.audioStream.prepare()
+    this.audioStream.stop()
+
+    let receivedFirstAudio = false
+
+    await this.conversation.ask(
+      prompt,
+      history,
+      {
+        onThinking: () => callbacks.onThinking(),
+        onSentence: (_index, text) => {
+          if (!receivedFirstAudio) {
+            callbacks.onSentencePreview(text)
+          }
+        },
+        onAudio: (meta, wavBytes) => {
+          receivedFirstAudio = true
+          this.audioStream.enqueueWav(wavBytes, {
+            sentenceText: meta.text,
+            index: meta.index,
+            isSentenceStart: meta.isSentenceStart,
+            isSentenceEnd: meta.isSentenceEnd,
+            sentenceGapMs: gapMs,
+          })
+        },
+        onDone: (fullText) => callbacks.onComplete(fullText),
+        onError: (message) => callbacks.onError(message),
+      },
+      signal,
+      proactiveTrigger,
+    )
+  }
+
+  stop(): void {
+    this.audioStream.stop()
+  }
+
+  sampleVoice(): VoiceSignal {
+    return this.audioStream.sample()
+  }
+
+  getStreamSnapshot(): AudioStreamSnapshot {
+    return this.audioStream.getSnapshot()
+  }
+
+  subscribeStream(listener: AudioStreamListener): () => void {
+    return this.audioStream.subscribe(listener)
+  }
+}

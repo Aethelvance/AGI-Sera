@@ -1,0 +1,224 @@
+import { create } from 'zustand'
+import { useAvatarStore } from '../../../avatar/infrastructure/state/useAvatarStore'
+import { useVoiceStore } from '../../../voice/infrastructure/state/useVoiceStore'
+import { AnalyzeVisionFrameUseCase } from '../../application/AnalyzeVisionFrameUseCase'
+import type { ActiveGestureMode } from '../../domain/HandGesture'
+import { ProactiveCalloutEngine } from '../../domain/ProactiveCalloutEngine'
+import type { ProactiveStage } from '../../domain/ProactiveCalloutEngine'
+import { INITIAL_VISUAL_PERCEPTION } from '../../domain/VisualPerceptionState'
+import type { VisualPerceptionState } from '../../domain/VisualPerceptionState'
+import { HttpVisionAnalyzerAdapter } from '../http/HttpVisionAnalyzerAdapter'
+
+const analyzeVisionUseCase = new AnalyzeVisionFrameUseCase(new HttpVisionAnalyzerAdapter())
+const proactiveEngine = new ProactiveCalloutEngine()
+let lastSeenUserActivityAt = 0
+
+export type CameraPermissionStatus = 'idle' | 'requesting' | 'active' | 'denied' | 'error'
+
+interface VisionStoreState {
+  isPreviewOpen: boolean
+  showOverlay: boolean
+  gesturesEnabled: boolean
+  gesturesReady: boolean
+  proactiveEnabled: boolean
+  proactiveStage: ProactiveStage
+  activeGesture: ActiveGestureMode
+  cameraStatus: CameraPermissionStatus
+  cameraError: string | null
+  workerConnected: boolean
+  mediaStream: MediaStream | null
+  perception: VisualPerceptionState
+  /** Decoupled trigger so both the UI button and future double-clap detector toggle the PiP cleanly. */
+  togglePreview: () => Promise<void>
+  requestCamera: () => Promise<void>
+  stopCamera: () => void
+  toggleOverlay: () => void
+  toggleGestures: () => void
+  toggleProactive: () => void
+  setGesturesReady: (ready: boolean) => void
+  setActiveGesture: (mode: ActiveGestureMode) => void
+  submitFrame: (jpegBlob: Blob, signal?: AbortSignal) => Promise<void>
+}
+
+export const useVisionStore = create<VisionStoreState>((set, get) => ({
+  isPreviewOpen: false,
+  showOverlay: true,
+  gesturesEnabled: true,
+  gesturesReady: false,
+  proactiveEnabled: true,
+  proactiveStage: 'waiting_entry',
+  activeGesture: 'none',
+  cameraStatus: 'idle',
+  cameraError: null,
+  workerConnected: false,
+  mediaStream: null,
+  perception: INITIAL_VISUAL_PERCEPTION,
+
+  requestCamera: async () => {
+    const current = get()
+    if (current.mediaStream && current.cameraStatus === 'active') {
+      return
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      set({
+        cameraStatus: 'error',
+        cameraError: 'Tu navegador no soporta acceso a cámara (getUserMedia).',
+      })
+      return
+    }
+
+    set({ cameraStatus: 'requesting', cameraError: null })
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 30 },
+          facingMode: 'user',
+        },
+        audio: false,
+      })
+
+      const [videoTrack] = stream.getVideoTracks()
+      if (videoTrack) {
+        videoTrack.addEventListener('ended', () => {
+          get().stopCamera()
+        })
+      }
+
+      proactiveEngine.reset()
+      set({
+        mediaStream: stream,
+        cameraStatus: 'active',
+        cameraError: null,
+        proactiveStage: proactiveEngine.getStage(),
+      })
+    } catch (err) {
+      const domErr = err as DOMException | undefined
+      if (domErr?.name === 'NotAllowedError' || domErr?.name === 'PermissionDeniedError') {
+        set({
+          cameraStatus: 'denied',
+          cameraError: 'Permiso de cámara denegado. Habilítalo en el navegador para continuar.',
+        })
+      } else if (domErr?.name === 'NotFoundError' || domErr?.name === 'DevicesNotFoundError') {
+        set({
+          cameraStatus: 'error',
+          cameraError: 'No se encontró ninguna cámara conectada en el navegador.',
+        })
+      } else {
+        set({
+          cameraStatus: 'error',
+          cameraError:
+            domErr?.message || 'No se pudo abrir la cámara del navegador (verifica si está ocupada).',
+        })
+      }
+    }
+  },
+
+  stopCamera: () => {
+    const stream = get().mediaStream
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        track.stop()
+      }
+    }
+    proactiveEngine.reset()
+    void analyzeVisionUseCase.reset()
+    set({
+      mediaStream: null,
+      cameraStatus: 'idle',
+      cameraError: null,
+      workerConnected: false,
+      isPreviewOpen: false,
+      activeGesture: 'none',
+      proactiveStage: 'waiting_entry',
+      perception: INITIAL_VISUAL_PERCEPTION,
+    })
+  },
+
+  togglePreview: async () => {
+    const { isPreviewOpen, cameraStatus, requestCamera } = get()
+    if (!isPreviewOpen) {
+      set({ isPreviewOpen: true })
+      if (cameraStatus !== 'active' && cameraStatus !== 'requesting') {
+        await requestCamera()
+      }
+    } else {
+      set({ isPreviewOpen: false })
+    }
+  },
+
+  toggleOverlay: () => {
+    set((state) => ({ showOverlay: !state.showOverlay }))
+  },
+
+  toggleGestures: () => {
+    set((state) => ({
+      gesturesEnabled: !state.gesturesEnabled,
+      activeGesture: state.gesturesEnabled ? 'none' : state.activeGesture,
+    }))
+  },
+
+  toggleProactive: () => {
+    set((state) => {
+      const next = !state.proactiveEnabled
+      if (next) {
+        proactiveEngine.reset()
+      }
+      return {
+        proactiveEnabled: next,
+        proactiveStage: proactiveEngine.getStage(),
+      }
+    })
+  },
+
+  setGesturesReady: (ready) => set({ gesturesReady: ready }),
+
+  setActiveGesture: (mode) => {
+    if (get().activeGesture !== mode) {
+      set({ activeGesture: mode })
+    }
+  },
+
+  submitFrame: async (jpegBlob, signal) => {
+    try {
+      const next = await analyzeVisionUseCase.execute(jpegBlob, signal)
+      const nowMs = Date.now()
+      const avatar = useAvatarStore.getState()
+      const voice = useVoiceStore.getState()
+
+      if (avatar.lastUserActivityAt > lastSeenUserActivityAt) {
+        lastSeenUserActivityAt = avatar.lastUserActivityAt
+        proactiveEngine.notifyUserInteracted()
+      }
+
+      const assistantBusy =
+        avatar.isRequesting || avatar.stream.status !== 'idle' || avatar.mode !== 'idle'
+      const userSpeaking = voice.isHearingSpeech || voice.waitingMore
+
+      const trigger = proactiveEngine.tick({
+        nowMs,
+        enabled: get().proactiveEnabled,
+        personPresent: next.personPresent,
+        lookingAtCamera: next.gaze.lookingAtCamera,
+        assistantBusy,
+        userSpeaking,
+      })
+
+      set({
+        perception: next,
+        workerConnected: true,
+        proactiveStage: proactiveEngine.getStage(),
+      })
+
+      if (trigger) {
+        void avatar.triggerProactive(trigger)
+      }
+    } catch (err) {
+      if ((err as DOMException)?.name === 'AbortError') {
+        return
+      }
+      set({ workerConnected: false })
+    }
+  },
+}))

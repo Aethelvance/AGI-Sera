@@ -1,0 +1,234 @@
+import { useEffect, useState } from 'react'
+import type { FormEvent } from 'react'
+import type { TurnVerdictEvent } from '../../../voice/domain/VoiceSessionState'
+import { useVoiceStore } from '../../../voice/infrastructure/state/useVoiceStore'
+import { useAvatarStore } from '../state/useAvatarStore'
+
+function formatVerdictChip(verdict: TurnVerdictEvent): string {
+  const ms = verdict.judgment?.latencyMs ? ` · ${verdict.judgment.latencyMs}ms` : ''
+  const src = verdict.judgment?.source === 'jev' ? 'JEV' : 'Gate'
+  switch (verdict.action) {
+    case 'respond':
+      return `${src}: enviando${ms}`
+    case 'interrupt_and_respond':
+      return `${src}: corte confirmado${ms}`
+    case 'wait_more':
+      return `${src}: esperando cierre…${ms}`
+    case 'ignore':
+      return `${src}: ignorado (${verdict.reason.replace(/_/g, ' ')})${ms}`
+  }
+}
+
+export function SeraChatBar() {
+  const mode = useAvatarStore((state) => state.mode)
+  const isRequesting = useAvatarStore((state) => state.isRequesting)
+  const stream = useAvatarStore((state) => state.stream)
+  const previewSubtitle = useAvatarStore((state) => state.previewSubtitle)
+  const errorMessage = useAvatarStore((state) => state.errorMessage)
+  const askSera = useAvatarStore((state) => state.askSera)
+  const stopConversation = useAvatarStore((state) => state.stopConversation)
+
+  const micStatus = useVoiceStore((state) => state.micStatus)
+  const wsConnected = useVoiceStore((state) => state.wsConnected)
+  const isHearingSpeech = useVoiceStore((state) => state.isHearingSpeech)
+  const waitingMore = useVoiceStore((state) => state.waitingMore)
+  const liveTranscript = useVoiceStore((state) => state.liveTranscript)
+  const lastVerdict = useVoiceStore((state) => state.lastVerdict)
+  const voiceError = useVoiceStore((state) => state.errorMessage)
+  const toggleMic = useVoiceStore((state) => state.toggleMic)
+  const stopMic = useVoiceStore((state) => state.stopMic)
+
+  const [input, setInput] = useState('')
+  const [showTextInput, setShowTextInput] = useState(true)
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      if (event.key.toLowerCase() === 'c' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        setShowTextInput((prev) => !prev)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      stopConversation()
+      stopMic()
+    }
+  }, [stopConversation, stopMic])
+
+  const isSpeaking = mode === 'speaking' || stream.status === 'playing'
+  const isThinking = !isSpeaking && (mode === 'thinking' || isRequesting)
+  const isBusy = isSpeaking || isThinking
+  const isMicActive = micStatus === 'active'
+  const isMicRequesting = micStatus === 'requesting'
+
+  const subtitle = stream.currentSentence ?? previewSubtitle
+  const activeError = errorMessage ?? voiceError
+
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const trimmed = input.trim()
+    if (!trimmed) return
+    setInput('')
+    void askSera(trimmed)
+  }
+
+  return (
+    <aside
+      aria-label="Conversación con Sera"
+      className="pointer-events-none fixed inset-x-0 bottom-7 z-10 flex flex-col items-center gap-2.5 px-4"
+    >
+      {activeError && (
+        <p
+          role="alert"
+          className="pointer-events-auto max-w-lg rounded-full border border-[#ff1f4b]/35 bg-[#ff1f4b]/10 px-4 py-1.5 text-center text-xs text-white/90 backdrop-blur-md"
+        >
+          {activeError}
+        </p>
+      )}
+
+      {/* Real-time user voice transcript while speaking or waiting for sentence completion */}
+      {(liveTranscript || (isMicActive && isHearingSpeech)) && (
+        <div
+          aria-live="off"
+          className="max-w-xl rounded-2xl border border-white/12 bg-white/[0.05] px-4 py-1.5 text-center text-xs text-[#F4F6FA] backdrop-blur-md"
+        >
+          <span className="mr-2 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 align-middle" aria-hidden="true" />
+          <span className="text-[#8A94A6]">Tú: </span>
+          <span>{liveTranscript || 'Escuchando…'}</span>
+          {waitingMore && <span className="ml-1.5 text-[#8A94A6]">(esperando…)</span>}
+        </div>
+      )}
+
+      {/* Sera's spoken subtitle */}
+      {subtitle && (
+        <p className="max-w-xl text-center text-sm leading-relaxed text-[#f4f6fa]/85 drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
+          {subtitle}
+        </p>
+      )}
+
+      {/* Subtle JEV gate telemetry pill when mic is active */}
+      {isMicActive && lastVerdict && (
+        <span
+          aria-live="off"
+          className="rounded-full border border-white/8 bg-black/55 px-3 py-0.5 text-[10px] tracking-wide text-[#8A94A6] backdrop-blur-sm tabular-nums"
+        >
+          {formatVerdictChip(lastVerdict)}
+        </span>
+      )}
+
+      <div className="pointer-events-auto flex w-full max-w-xl items-center justify-center gap-2">
+        {/* Primary Voice-First Mic Toggle */}
+        <button
+          type="button"
+          aria-pressed={isMicActive}
+          aria-label={isMicActive ? 'Silenciar micrófono' : 'Activar micrófono para hablar con Sera'}
+          onClick={() => void toggleMic()}
+          className={`inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-2 rounded-full border px-4 text-xs font-medium tracking-wide backdrop-blur-md transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/80 ${
+            isMicActive
+              ? isHearingSpeech
+                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100 shadow-[0_0_24px_rgba(52,211,153,0.3)]'
+                : 'border-white/25 bg-white/10 text-[#F4F6FA]'
+              : 'border-white/10 bg-white/[0.04] text-[#F4F6FA] hover:border-white/20 hover:bg-white/[0.08]'
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`h-2 w-2 rounded-full transition-colors ${
+              isMicActive
+                ? wsConnected
+                  ? isHearingSpeech
+                    ? 'animate-pulse bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
+                    : 'bg-emerald-400'
+                  : 'animate-pulse bg-amber-300'
+                : isMicRequesting
+                  ? 'animate-pulse bg-white'
+                  : 'bg-white/35'
+            }`}
+          />
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.75"
+            className="h-4 w-4"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M12 18.75a6 6 0 006-6v-1.5m-6 7.5a6 6 0 01-6-6v-1.5m6 7.5v3.75m-3.75 0h7.5M12 15.75a3 3 0 01-3-3V4.5a3 3 0 116 0v8.25a3 3 0 01-3 3z"
+            />
+          </svg>
+          <span>
+            {isMicRequesting ? 'Permiso…' : isMicActive ? 'Voz ON' : 'Hablar'}
+          </span>
+        </button>
+
+        {/* Optional text input bar (toggleable with C) */}
+        {showTextInput && (
+          <form
+            onSubmit={handleSubmit}
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] p-1.5 pl-4 backdrop-blur-md transition-colors focus-within:border-white/25 focus-within:bg-white/[0.06]"
+          >
+            <span
+              aria-hidden="true"
+              className={`h-2 w-2 shrink-0 rounded-full transition-all duration-300 ${
+                isSpeaking
+                  ? 'scale-125 bg-[#ff1f4b] shadow-[0_0_12px_rgba(255,31,75,0.95)]'
+                  : isThinking
+                    ? 'scale-110 animate-pulse bg-white shadow-[0_0_12px_rgba(255,255,255,0.95)]'
+                    : 'bg-white/30'
+              }`}
+            />
+
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder={
+                isThinking
+                  ? 'Sera está pensando…'
+                  : isMicActive
+                    ? 'Habla o escribe a Sera…'
+                    : 'Pregúntale algo a Sera…'
+              }
+              aria-label="Pregunta para Sera"
+              autoComplete="off"
+              className="min-w-0 flex-1 bg-transparent py-2 text-sm text-[#f4f6fa] placeholder:text-[#8a94a6] focus:outline-none"
+            />
+
+            {isBusy && (
+              <button
+                type="button"
+                onClick={stopConversation}
+                className="inline-flex min-h-9 shrink-0 cursor-pointer items-center rounded-full border border-white/10 bg-white/[0.06] px-3.5 text-xs font-medium text-white/85 transition-colors hover:bg-white/[0.14] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/80"
+              >
+                Detener
+              </button>
+            )}
+
+            <button
+              type="submit"
+              aria-disabled={input.trim().length === 0}
+              className="inline-flex min-h-9 shrink-0 cursor-pointer items-center rounded-full border border-[#ff1f4b]/35 bg-[#ff1f4b]/20 px-4 text-xs font-medium text-white transition-colors hover:bg-[#ff1f4b]/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/80"
+            >
+              Enviar
+            </button>
+          </form>
+        )}
+      </div>
+    </aside>
+  )
+}
