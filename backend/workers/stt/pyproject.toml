@@ -1,0 +1,13 @@
+[project]
+name = "stt-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.34.0",
+  "faster-whisper>=1.1.0",
+  "numpy>=1.26.0,<2.3.0",
+  "onnxruntime>=1.19.0",
+  "nvidia-cublas-cu12>=12.4.0",
+  "nvidia-cudnn-cu12>=9.1.0",
+]

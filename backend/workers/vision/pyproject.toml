@@ -1,0 +1,18 @@
+[project]
+name = "vision-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn>=0.34.0",
+  "opencv-python-headless>=4.10.0",
+  "numpy>=1.26.0,<2.3.0",
+  "pillow>=10.4.0",
+  "mediapipe>=0.10.18",
+  "ultralytics>=8.3.95",
+  "transformers>=4.46.0",
+  "torch>=2.5.0",
+  "torchvision>=0.20.0",
+  "huggingface-hub>=0.27.0",
+  "clip @ git+https://github.com/ultralytics/CLIP.git",
+]

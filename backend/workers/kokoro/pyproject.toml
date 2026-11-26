@@ -1,0 +1,11 @@
+[project]
+name = "kokoro-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "kokoro-onnx>=0.4.9",
+  "fastapi>=0.115.0",
+  "uvicorn>=0.34.0",
+  "soundfile>=0.13.0",
+  "numpy>=1.26.0",
+]
