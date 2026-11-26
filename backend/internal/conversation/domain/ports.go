@@ -8,6 +8,7 @@ type LLMGatewayPort interface {
 		prompt Prompt,
 		history []HistoryMessage,
 		awareness VisualAwareness,
+		mood SessionMoodSnapshot,
 		gameState LiveGameState,
 		includeGamePrompt bool,
 		includeMusicPrompt bool,
@@ -38,4 +39,11 @@ type VisualContextProviderPort interface {
 // without requiring an extra tool-call round-trip.
 type LeaderboardSummaryProviderPort interface {
 	TopStandings(ctx context.Context, gameID string, limit int) []LeaderboardEntrySummary
+}
+
+// DJCatalogProviderPort supplies diverse local karaoke-ready track & vibe choices for Sera's DJ role
+// so she curates coherent sets from the 425-track local library without waiting for downloads.
+type DJCatalogProviderPort interface {
+	SamplePartyTracks(ctx context.Context, excludeTitles []string, limit int) []DJTrackSummary
+	SampleVibeBuckets(ctx context.Context, excludeVibe string, excludeTitles []string) []DJVibeOption
 }

@@ -130,6 +130,7 @@ export class VoiceWebSocketAdapter implements VoiceGatewayPort {
           speaking: context.speaking,
           currentUtterance: context.currentUtterance,
           lastMessage: context.lastMessage,
+          directBooth: context.directBooth === true,
         }),
       )
     }

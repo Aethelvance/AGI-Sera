@@ -8,8 +8,18 @@ function makeHand(options: {
   pinch?: boolean
   fist?: boolean
   victory?: boolean
+  rockHorns?: boolean
+  thumbOut?: boolean
 }): HandLandmarkPoint[] {
-  const { cx, cy, pinch = false, fist = false, victory = false } = options
+  const {
+    cx,
+    cy,
+    pinch = false,
+    fist = false,
+    victory = false,
+    rockHorns = false,
+    thumbOut = false,
+  } = options
   const pts: HandLandmarkPoint[] = Array.from({ length: 21 }, () => ({ x: cx, y: cy, z: 0 }))
   // Wrist (0) and Middle MCP (9) define palmSize = 0.15
   pts[0] = { x: cx, y: cy + 0.15, z: 0 }
@@ -26,6 +36,21 @@ function makeHand(options: {
     pts[16] = { x: cx + 0.03, y: cy + 0.06, z: 0 }
     pts[18] = { x: cx + 0.07, y: cy, z: 0 }
     pts[20] = { x: cx + 0.06, y: cy + 0.07, z: 0 }
+  } else if (rockHorns) {
+    // Rock horns (🤘 / 🤟): index & pinky extended, middle & ring folded toward palm
+    pts[4] = thumbOut ? { x: cx - 0.11, y: cy + 0.01, z: 0 } : { x: cx + 0.01, y: cy + 0.04, z: 0 }
+    // Index extended
+    pts[6] = { x: cx - 0.05, y: cy - 0.03, z: 0 }
+    pts[8] = { x: cx - 0.06, y: cy - 0.14, z: 0 }
+    // Middle folded
+    pts[10] = { x: cx, y: cy - 0.02, z: 0 }
+    pts[12] = { x: cx, y: cy + 0.05, z: 0 }
+    // Ring folded
+    pts[14] = { x: cx + 0.04, y: cy - 0.01, z: 0 }
+    pts[16] = { x: cx + 0.04, y: cy + 0.06, z: 0 }
+    // Pinky extended
+    pts[18] = { x: cx + 0.08, y: cy - 0.02, z: 0 }
+    pts[20] = { x: cx + 0.1, y: cy - 0.12, z: 0 }
   } else if (pinch) {
     pts[4] = { x: cx - 0.01, y: cy - 0.08, z: 0 }
     pts[6] = { x: cx - 0.02, y: cy - 0.03, z: 0 }
@@ -177,5 +202,34 @@ describe('HandGestureController', () => {
     ])
     expect(volUp.djVolumeDelta).toBeGreaterThan(0)
     expect(volUp.deltaDolly).toBe(0)
+  })
+
+  it('detects rock horns + open palm as DJ Booth call without triggering exit, skip, or camera orbit', () => {
+    const ctrl = new HandGestureController()
+    // Classic 🤘 (thumb tucked) + ✋ open palm
+    const boothCmd = ctrl.update([
+      makeHand({ cx: 0.28, cy: 0.5, rockHorns: true }),
+      makeHand({ cx: 0.72, cy: 0.5 }),
+    ])
+    expect(boothCmd.djBoothCall).toBe(true)
+    expect(boothCmd.djGesture).toBe('none')
+    expect(boothCmd.twoPalmsUp.active).toBe(false)
+    expect(boothCmd.mode).toBe('none')
+    expect(boothCmd.deltaAzimuth).toBe(0)
+
+    // 🤟 variant (thumb out) + ✋ open palm on opposite side also triggers cleanly
+    const ilyBoothCmd = ctrl.update([
+      makeHand({ cx: 0.28, cy: 0.52 }),
+      makeHand({ cx: 0.72, cy: 0.48, rockHorns: true, thumbOut: true }),
+    ])
+    expect(ilyBoothCmd.djBoothCall).toBe(true)
+    expect(ilyBoothCmd.mode).toBe('none')
+    expect(ilyBoothCmd.deltaAzimuth).toBe(0)
+
+    // Rock horns alone (single hand) must NOT trigger DJ Booth call or orbit camera
+    const soloHorns = ctrl.update([makeHand({ cx: 0.5, cy: 0.5, rockHorns: true })])
+    expect(soloHorns.djBoothCall).toBe(false)
+    expect(soloHorns.mode).toBe('none')
+    expect(soloHorns.deltaAzimuth).toBe(0)
   })
 })

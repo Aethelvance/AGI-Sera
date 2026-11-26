@@ -72,6 +72,7 @@ export interface CameraGestureCommand {
   readonly tankControl: TankControlSnapshot
   readonly twoPalmsUp: TwoPalmsUpSnapshot
   readonly djGesture: DjCrossfadeGesture
+  readonly djBoothCall: boolean // Rock horns (🤘) + Open palm (✋) to summon Sera DJ Booth
   readonly djVolumeDelta: number // Raised palm + Victory V vertical fader delta (>0 louder, <0 quieter)
 }
 
@@ -85,6 +86,7 @@ export const IDLE_GESTURE_COMMAND: CameraGestureCommand = {
   tankControl: IDLE_TANK_CONTROL,
   twoPalmsUp: IDLE_TWO_PALMS_UP,
   djGesture: 'none',
+  djBoothCall: false,
   djVolumeDelta: 0,
 }
 
@@ -92,6 +94,8 @@ interface ClassifiedHand {
   readonly isPinching: boolean
   readonly isFist: boolean
   readonly isVictoryV: boolean
+  readonly isRockHorns: boolean
+  readonly isOpenPalm: boolean
   readonly isOpenPalmUp: boolean
   readonly anchorX: number
   readonly anchorY: number
@@ -107,6 +111,7 @@ function classifySingleHand(
   lms: readonly HandLandmarkPoint[],
   wasPinching: boolean,
   wasFist: boolean,
+  wasRockHorns: boolean,
 ): ClassifiedHand | null {
   if (lms.length < 21) return null
 
@@ -156,18 +161,42 @@ function classifySingleHand(
     pinkyCurled &&
     fingersSpread
 
-  // Open palm pointing upward in upper/mid camera zone (for two-palms-up Party Mode exit 🙌 ↑)
-  const pointingUp = middleTip.y < wrist.y - palmSize * 0.58 && indexTip.y < wrist.y - palmSize * 0.45
-  const isOpenPalmUp =
+  // Rock Horns (🤘 / 🤟): index & pinky extended while middle & ring are folded (thumb free)
+  const hornCurlFactor = wasRockHorns ? 1.24 : 1.15
+  const hornMiddleFolded =
+    !middleExtended &&
+    (dist2D(middleTip, wrist) < dist2D(middlePip, wrist) * hornCurlFactor ||
+      middleTip.y > middlePip.y - palmSize * 0.04)
+  const hornRingFolded =
+    !ringExtended &&
+    (dist2D(ringTip, wrist) < dist2D(ringPip, wrist) * hornCurlFactor ||
+      ringTip.y > ringPip.y - palmSize * 0.04)
+  const hornPinkyExtended =
+    dist2D(pinkyTip, wrist) > dist2D(pinkyPip, wrist) * (wasRockHorns ? 1.02 : 1.05)
+  const isRockHorns =
     !isPinching &&
     !isFist &&
+    pinchDist > palmSize * 0.42 &&
+    indexExtended &&
+    hornPinkyExtended &&
+    hornMiddleFolded &&
+    hornRingFolded
+
+  // Open palm pointing upward (✋): full open hand usable at chest or shoulder height for DJ combos,
+  // while isOpenPalmUp keeps the stricter upper-frame gate for two-palms-up Party Mode exit (🙌 ↑).
+  const pointingUp = middleTip.y < wrist.y - palmSize * 0.58 && indexTip.y < wrist.y - palmSize * 0.45
+  const isOpenPalm =
+    !isPinching &&
+    !isFist &&
+    !isRockHorns &&
     indexExtended &&
     middleExtended &&
     ringExtended &&
     pinkyExtended &&
     pointingUp &&
-    wrist.y < 0.88 &&
-    middleTip.y < 0.68
+    wrist.y < 0.94 &&
+    middleTip.y < 0.84
+  const isOpenPalmUp = isOpenPalm && wrist.y < 0.88 && middleTip.y < 0.68
 
   const anchorX = isPinching ? (thumbTip.x + indexTip.x) * 0.5 : (indexTip.x + middleTip.x) * 0.5
   const anchorY = isPinching ? (thumbTip.y + indexTip.y) * 0.5 : (indexTip.y + middleTip.y) * 0.5
@@ -178,6 +207,8 @@ function classifySingleHand(
     isPinching,
     isFist,
     isVictoryV,
+    isRockHorns,
+    isOpenPalm,
     isOpenPalmUp,
     anchorX,
     anchorY,
@@ -201,6 +232,7 @@ export class HandGestureController {
   private hasAnchor = false
   private djVolSmoothY = 0
   private hasDjVolAnchor = false
+  private lastDjBoothCall = false
   private lastLeft: PinchAnchor = { active: false, x: 0.3, y: 0.72 }
   private lastRight: PinchAnchor = { active: false, x: 0.7, y: 0.72 }
   private lastPrimary: PinchAnchor = { active: false, x: 0.5, y: 0.5 }
@@ -213,6 +245,7 @@ export class HandGestureController {
     this.smoothY = 0
     this.djVolSmoothY = 0
     this.hasDjVolAnchor = false
+    this.lastDjBoothCall = false
     this.lastLeft = { active: false, x: 0.3, y: 0.72 }
     this.lastRight = { active: false, x: 0.7, y: 0.72 }
     this.lastPrimary = { active: false, x: 0.5, y: 0.5 }
@@ -378,16 +411,22 @@ export class HandGestureController {
       this.lastLeft.active ||
       this.lastRight.active
     const wasFist = this.lastTank.burstFist
+    const wasRockHorns = this.lastDjBoothCall
 
     const classified: ClassifiedHand[] = []
     for (const hand of hands) {
-      const parsed = classifySingleHand(hand, wasPinch, wasFist)
+      const parsed = classifySingleHand(hand, wasPinch, wasFist, wasRockHorns)
       if (parsed) classified.push(parsed)
     }
 
     const pinchingHands = classified.filter((h) => h.isPinching)
+    const rockHornsHands = classified.filter((h) => h.isRockHorns)
     const victoryHand = classified.find((h) => h.isVictoryV)
+    const openPalms = classified.filter((h) => h.isOpenPalm)
     const openPalmsUp = classified.filter((h) => h.isOpenPalmUp)
+    const djBoothCall =
+      rockHornsHands.length >= 1 && openPalms.some((p) => p !== rockHornsHands[0])
+    this.lastDjBoothCall = djBoothCall
     const twoPalmsUp: TwoPalmsUpSnapshot =
       openPalmsUp.length >= 2
         ? {
@@ -413,6 +452,21 @@ export class HandGestureController {
     const dualPinch = this.resolveDualPinch(pinchingHands)
     const primaryHand = this.resolvePrimaryHand(classified)
     const tankControl = this.resolveTankControl(classified)
+
+    // DJ Booth voice call combo (🤘 Rock Horns + ✋ Open Palm): zero pinch involvement, never orbits 3D lyrics
+    if (djBoothCall) {
+      this.activeMode = 'none'
+      this.hasAnchor = false
+      this.hasDjVolAnchor = false
+      return {
+        ...IDLE_GESTURE_COMMAND,
+        dualPinch,
+        primaryHand,
+        tankControl,
+        twoPalmsUp,
+        djBoothCall: true,
+      }
+    }
 
     // DJ Volume Fader combo: one hand open palm up (✋) + the OTHER hand in Victory V (✌️) moving up/down
     const hasPalmPlusVictory =
@@ -467,16 +521,13 @@ export class HandGestureController {
       this.activeMode = 'dual_pinch'
       this.hasAnchor = false
       return {
+        ...IDLE_GESTURE_COMMAND,
         mode: 'dual_pinch',
-        deltaAzimuth: 0,
-        deltaPolar: 0,
-        deltaDolly: 0,
         dualPinch,
         primaryHand,
         tankControl,
         twoPalmsUp,
         djGesture,
-        djVolumeDelta: 0,
       }
     }
 
@@ -485,7 +536,15 @@ export class HandGestureController {
         this.activeMode = 'zoom_v'
         this.smoothY = victoryHand.anchorY
         this.hasAnchor = true
-        return { mode: 'zoom_v', deltaAzimuth: 0, deltaPolar: 0, deltaDolly: 0, dualPinch, primaryHand, tankControl, twoPalmsUp, djGesture, djVolumeDelta: 0 }
+        return {
+          ...IDLE_GESTURE_COMMAND,
+          mode: 'zoom_v',
+          dualPinch,
+          primaryHand,
+          tankControl,
+          twoPalmsUp,
+          djGesture,
+        }
       }
 
       const nextY = this.smoothY * 0.55 + victoryHand.anchorY * 0.45
@@ -494,16 +553,14 @@ export class HandGestureController {
 
       const deltaDolly = Math.abs(dy) > 0.0022 ? -dy * 10.5 : 0
       return {
+        ...IDLE_GESTURE_COMMAND,
         mode: 'zoom_v',
-        deltaAzimuth: 0,
-        deltaPolar: 0,
         deltaDolly,
         dualPinch,
         primaryHand,
         tankControl,
         twoPalmsUp,
         djGesture,
-        djVolumeDelta: 0,
       }
     }
 
@@ -514,7 +571,15 @@ export class HandGestureController {
         this.smoothX = hand.anchorX
         this.smoothY = hand.anchorY
         this.hasAnchor = true
-        return { mode: 'orbit', deltaAzimuth: 0, deltaPolar: 0, deltaDolly: 0, dualPinch, primaryHand, tankControl, twoPalmsUp, djGesture, djVolumeDelta: 0 }
+        return {
+          ...IDLE_GESTURE_COMMAND,
+          mode: 'orbit',
+          dualPinch,
+          primaryHand,
+          tankControl,
+          twoPalmsUp,
+          djGesture,
+        }
       }
 
       const nextX = this.smoothX * 0.55 + hand.anchorX * 0.45
@@ -527,16 +592,15 @@ export class HandGestureController {
       const deltaAzimuth = Math.abs(dx) > 0.002 ? dx * 4.8 : 0
       const deltaPolar = Math.abs(dy) > 0.002 ? dy * 3.0 : 0
       return {
+        ...IDLE_GESTURE_COMMAND,
         mode: 'orbit',
         deltaAzimuth,
         deltaPolar,
-        deltaDolly: 0,
         dualPinch,
         primaryHand,
         tankControl,
         twoPalmsUp,
         djGesture,
-        djVolumeDelta: 0,
       }
     }
 

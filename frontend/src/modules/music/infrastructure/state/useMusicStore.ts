@@ -1,15 +1,20 @@
 import { create } from 'zustand'
+import type { DJContextPayload } from '../../../avatar/domain/ConversationPort'
 import { useAvatarStore } from '../../../avatar/infrastructure/state/useAvatarStore'
 import { useGameStore } from '../../../game/infrastructure/state/useGameStore'
 import { particleHologram } from '../../../particles/infrastructure/ParticleHologramEngine'
 import {
   consumeVictoryVolumeDelta,
+  readDjBoothCallState,
   readDjGestureState,
   readTwoPalmsUpState,
   setPartyZoomLocked,
 } from '../../../vision/infrastructure/state/gestureBridge'
 import { useVisionStore } from '../../../vision/infrastructure/state/useVisionStore'
-import { useVoiceStore } from '../../../voice/infrastructure/state/useVoiceStore'
+import {
+  registerDjBoothTranscriptHandler,
+  useVoiceStore,
+} from '../../../voice/infrastructure/state/useVoiceStore'
 import type {
   MusicControlAction,
   MusicDownloadJob,
@@ -39,7 +44,64 @@ let lastPalmsAvgY: number | null = null
 let djHoldDir: 'none' | 'next' | 'prev' = 'none'
 let djHoldProgress = 0
 let djCooldownUntil = 0
+let djBoothHoldProgress = 0
+let djBoothCooldownUntil = 0
+let djBoothAskPollTimer: number | null = null
+let djBoothSilenceTimer: number | null = null
+let djBoothResponsePollTimer: number | null = null
+let djBoothSessionSeq = 0
 let voiceMicWasActiveBeforeMusicMode = false
+
+// Sera DJ Role state (Modo Fiesta: coherent vibe sets, natural banter, skip rescue, hands-free booth)
+const DJ_MIN_COOLDOWN_MS = 90_000
+const DJ_SKIP_RESCUE_COOLDOWN_MS = 35_000
+const DJ_BOOTH_SILENCE_TIMEOUT_MS = 10_000
+let partyStartedAt = 0
+let partyTracksPlayedTotal = 0
+let djTracksSinceBanter = 0
+let djNextBanterTarget = 3 + Math.floor(Math.random() * 3)
+let djLastTriggerAt = 0
+let recentSkipTimestamps: number[] = []
+let recentSkippedTitles: string[] = []
+let djCrossfadeDeferTimer: number | null = null
+
+function clearDjBoothTimers(): void {
+  if (djBoothAskPollTimer !== null) {
+    window.clearTimeout(djBoothAskPollTimer)
+    djBoothAskPollTimer = null
+  }
+  if (djBoothSilenceTimer !== null) {
+    window.clearInterval(djBoothSilenceTimer)
+    djBoothSilenceTimer = null
+  }
+  if (djBoothResponsePollTimer !== null) {
+    window.clearTimeout(djBoothResponsePollTimer)
+    djBoothResponsePollTimer = null
+  }
+}
+
+function buildDjContext(
+  state: MusicStoreState,
+  extra?: Partial<DJContextPayload>,
+): DJContextPayload {
+  const now = Date.now()
+  return {
+    currentTrackTitle: state.currentTrack?.title,
+    currentTrackArtist: state.currentTrack?.artist,
+    currentVibe: state.currentVibe ?? undefined,
+    recentTitles: state.playHistory.slice(-6).map((t) => t.title),
+    skippedTitles: recentSkippedTitles.slice(-4),
+    tracksPlayed: Math.max(1, partyTracksPlayedTotal),
+    skipStreak: 0,
+    partyDurationSec:
+      partyStartedAt > 0 ? Math.max(1, Math.round((now - partyStartedAt) / 1000)) : 30,
+    ...extra,
+  }
+}
+
+function pickNextDjTarget(): number {
+  return 3 + Math.floor(Math.random() * 3) // random 3..5 songs
+}
 
 export function getKaraokeEngine(): ParticleKaraokeEngine {
   return karaokeEngine
@@ -85,11 +147,12 @@ function syncDuckingFromStores(): void {
   const seraSpeaking = avatar.mode === 'speaking' || avatar.stream.status === 'playing'
   const userSpeaking = voice.isHearingSpeech
   const micOpen = voice.micStatus === 'active'
+  const boothActive = music.djBoothPhase !== 'idle'
   engine.setAcousticState({
     mode: music.mode,
     userVolume: music.volume,
     partyVolume: music.partyVolume,
-    ducked: seraSpeaking || userSpeaking,
+    ducked: seraSpeaking || userSpeaking || boothActive,
     micOpen,
     headphonesMode: music.headphonesMode,
   })
@@ -111,12 +174,17 @@ export interface DjGestureHint {
   readonly progress: number
 }
 
+export type DjBoothPhase = 'idle' | 'asking' | 'listening' | 'responding'
+
 interface MusicStoreState {
   tracks: MusicTrack[]
   playHistory: MusicTrack[]
   artistQueue: MusicTrack[]
   pendingArtistQueries: string[]
   artistRadioLabel: string | null
+  currentVibe: string | null
+  currentVibeLabel: string | null
+  djBoothPhase: DjBoothPhase
   currentTrack: MusicTrack | null
   hasLoadedLyrics: boolean
   karaokeNextLine: string
@@ -163,6 +231,8 @@ interface MusicStoreState {
   deleteTrack: (trackId: string) => Promise<void>
   enterMusicMode: (deferUntilSeraFinishes?: boolean, suggestedTrack?: MusicTrack) => Promise<void>
   wakeFromMusicMode: (viaGesture?: boolean) => Promise<void>
+  openDjBooth: () => void
+  closeDjBooth: () => void
   syncKaraokePreview: (preview: KaraokePreviewSnapshot) => void
   handleSeraPlayAction: (payload: Record<string, unknown>) => void
   handleSeraControlAction: (action: MusicControlAction, payload?: Record<string, unknown>) => void
@@ -195,11 +265,17 @@ function startUnifiedGestureWatcher(
     const gameHud = useGameStore.getState().hud
     const gameActive = gameHud.phase !== 'idle'
     if (vision.cameraStatus !== 'active' || !vision.gesturesEnabled) {
-      if (partyExitProgressRef > 0 || djHoldProgress > 0 || gameExitProgressRef > 0) {
+      if (
+        partyExitProgressRef > 0 ||
+        djHoldProgress > 0 ||
+        djBoothHoldProgress > 0 ||
+        gameExitProgressRef > 0
+      ) {
         partyExitProgressRef = 0
         gameExitProgressRef = 0
         djHoldProgress = 0
         djHoldDir = 'none'
+        djBoothHoldProgress = 0
         set({ exitGestureProgress: 0, djGestureHint: null })
       }
       return
@@ -221,10 +297,11 @@ function startUnifiedGestureWatcher(
       } else {
         gameExitProgressRef = 0
       }
-      if (partyExitProgressRef > 0 || djHoldProgress > 0) {
+      if (partyExitProgressRef > 0 || djHoldProgress > 0 || djBoothHoldProgress > 0) {
         partyExitProgressRef = 0
         djHoldProgress = 0
         djHoldDir = 'none'
+        djBoothHoldProgress = 0
         set({ exitGestureProgress: 0, djGestureHint: null })
       }
       return
@@ -257,8 +334,28 @@ function startUnifiedGestureWatcher(
         void st.wakeFromMusicMode(true)
         return
       }
-    } else if (partyExitProgressRef > 0) {
+
+      // 1a. Hands-Free DJ Booth gesture (🤘 Rock Horns + ✋ Open Palm held 0.35s):
+      //     Summons Sera DJ to take initiative, ask what vibe/song you want, then auto-open & auto-close mic!
+      const boothCall = readDjBoothCallState()
+      if (boothCall && now >= djBoothCooldownUntil) {
+        djBoothHoldProgress = Math.min(1, djBoothHoldProgress + dt / 0.35)
+        if (djBoothHoldProgress >= 1) {
+          djBoothHoldProgress = 0
+          djBoothCooldownUntil = now + 2600
+          if (st.djBoothPhase === 'idle') {
+            st.openDjBooth()
+          } else if (st.djBoothPhase === 'listening') {
+            st.closeDjBooth()
+          }
+          return
+        }
+      } else if (djBoothHoldProgress > 0) {
+        djBoothHoldProgress = Math.max(0, djBoothHoldProgress - dt * 3.2)
+      }
+    } else if (partyExitProgressRef > 0 || djBoothHoldProgress > 0) {
       partyExitProgressRef = 0
+      djBoothHoldProgress = 0
       lastPalmsAvgY = null
       set({ exitGestureProgress: 0 })
     }
@@ -327,6 +424,9 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
   artistQueue: [],
   pendingArtistQueries: [],
   artistRadioLabel: null,
+  currentVibe: null,
+  currentVibeLabel: null,
+  djBoothPhase: 'idle',
   currentTrack: null,
   hasLoadedLyrics: false,
   karaokeNextLine: '',
@@ -356,9 +456,39 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
         const state = get()
         if (state.repeatTrack && state.currentTrack) {
           void state.playTrack(state.currentTrack, { crossfade: false, skipHistoryPush: true })
-        } else {
-          void state.playNext(false)
+          return
         }
+        if (state.mode === 'music_mode') {
+          partyTracksPlayedTotal++
+          djTracksSinceBanter++
+          const now = Date.now()
+          const avatar = useAvatarStore.getState()
+          const seraFree =
+            state.djBoothPhase === 'idle' &&
+            !avatar.isRequesting &&
+            avatar.mode === 'idle' &&
+            avatar.stream.status === 'idle'
+          const curatedSetFinished = Boolean(
+            state.currentVibeLabel &&
+              state.artistQueue.length > 0 &&
+              state.artistQueue[state.artistQueue.length - 1]?.id === state.currentTrack?.id,
+          )
+          const banterDue =
+            curatedSetFinished ||
+            (djTracksSinceBanter >= djNextBanterTarget && now - djLastTriggerAt >= DJ_MIN_COOLDOWN_MS)
+          if (seraFree && banterDue) {
+            djTracksSinceBanter = 0
+            djNextBanterTarget = pickNextDjTarget()
+            djLastTriggerAt = now
+            // Keep music flowing softly underneath while Sera DJ speaks & transitions to a fresh local vibe set
+            void state.playNext(false)
+            void avatar.triggerProactive('dj_banter', {
+              djContext: buildDjContext(state),
+            })
+            return
+          }
+        }
+        void state.playNext(false)
       },
       onPlayStateChange: (playing) => {
         set({ isPlaying: playing })
@@ -381,6 +511,48 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
     useVoiceStore.subscribe(syncDuckingFromStores)
     syncDuckingFromStores()
     startUnifiedGestureWatcher(set, get)
+
+    // Register hands-free DJ Booth voice handoff (🤘 + ✋):
+    // Claims the user's spoken vibe/song request while mic immediately auto-closes in useVoiceStore.
+    registerDjBoothTranscriptHandler((prompt) => {
+      const st = get()
+      if (st.mode !== 'music_mode' || st.djBoothPhase !== 'listening') {
+        return false
+      }
+      const sessionId = ++djBoothSessionSeq
+      clearDjBoothTimers()
+      set({ djBoothPhase: 'responding' })
+      syncDuckingFromStores()
+
+      const djCtx = buildDjContext(st, { boothRequest: true })
+      const avatar = useAvatarStore.getState()
+      const startedAt = Date.now()
+      let sawResponding = false
+      void avatar.askSera(prompt, djCtx)
+
+      const checkDone = () => {
+        if (sessionId !== djBoothSessionSeq) return
+        const cur = get()
+        if (cur.mode !== 'music_mode' || cur.djBoothPhase !== 'responding') return
+        const av = useAvatarStore.getState()
+        if (av.isRequesting || av.stream.status === 'playing' || av.mode === 'speaking') {
+          sawResponding = true
+        }
+        const elapsed = Date.now() - startedAt
+        const finished =
+          (sawResponding && !av.isRequesting && av.stream.status === 'idle' && av.mode === 'idle') ||
+          elapsed >= 16_000
+        if (finished) {
+          djBoothResponsePollTimer = null
+          set({ djBoothPhase: 'idle' })
+          syncDuckingFromStores()
+        } else {
+          djBoothResponsePollTimer = window.setTimeout(checkDone, 180)
+        }
+      }
+      djBoothResponsePollTimer = window.setTimeout(checkDone, 360)
+      return true
+    })
 
     await get().refreshLibrary()
 
@@ -427,7 +599,13 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
 
   toggleDrawer: () => set((s) => ({ isDrawerOpen: !s.isDrawerOpen })),
   closeDrawer: () => set({ isDrawerOpen: false }),
-  clearArtistRadio: () => set({ artistQueue: [], pendingArtistQueries: [], artistRadioLabel: null }),
+  clearArtistRadio: () =>
+    set({
+      artistQueue: [],
+      pendingArtistQueries: [],
+      artistRadioLabel: null,
+      currentVibeLabel: null,
+    }),
 
   syncKaraokePreview: (preview) => {
     if (get().karaokeNextLine !== preview.nextLine) {
@@ -539,7 +717,8 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
   playNext: async (showCrossfadeToast = false) => {
     const st = get()
 
-    // If an Artist Radio is active, stay on that artist's local queue or fetch their next queued YouTube song!
+    // If an Artist Radio or curated DJ Vibe Set is active, let the user skip freely through the list
+    // without 2-skip interruptions (they can call Sera anytime via 🤘 + ✋ to end/replace the list!).
     if (st.artistRadioLabel) {
       const curIdx = st.artistQueue.findIndex((t) => t.id === st.currentTrack?.id)
       if (curIdx >= 0 && curIdx + 1 < st.artistQueue.length) {
@@ -563,7 +742,7 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
         return
       }
 
-      if (st.artistQueue.length > 1) {
+      if (st.artistQueue.length > 1 && !st.currentVibeLabel) {
         const wrapped = st.artistQueue[0].id === st.currentTrack?.id ? st.artistQueue[1] : st.artistQueue[0]
         if (showCrossfadeToast) {
           showTransientDjToast(`Crossfade (${st.artistRadioLabel}) → ${wrapped.title}`, set)
@@ -579,6 +758,7 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
     if (showCrossfadeToast) {
       showTransientDjToast(`Crossfade siguiente → ${next.title}`, set)
       particleHologram.showSkip('next', next.title)
+      maybeTriggerDjSkipRescue(st, st.currentTrack?.title)
     }
     await st.playTrack(next, { crossfade: true })
   },
@@ -599,6 +779,9 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
     if (showCrossfadeToast) {
       showTransientDjToast(`Crossfade anterior ← ${prevTrack.title}`, set)
       particleHologram.showSkip('prev', prevTrack.title)
+      if (!st.artistRadioLabel) {
+        maybeTriggerDjSkipRescue(st, st.currentTrack?.title)
+      }
     }
     await st.playTrack(prevTrack, { crossfade: true, skipHistoryPush: true })
   },
@@ -694,13 +877,21 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
       if (get().mode !== 'music_mode') {
         voiceMicWasActiveBeforeMusicMode =
           voiceState.micStatus === 'active' || voiceState.micStatus === 'requesting'
+        partyStartedAt = Date.now()
+        partyTracksPlayedTotal = 1
+        djTracksSinceBanter = 0
+        djNextBanterTarget = pickNextDjTarget()
+        recentSkipTimestamps = []
+        recentSkippedTitles = []
       }
       voiceState.setMusicModePaused(true)
 
       setPartyZoomLocked(true)
+      djBoothHoldProgress = 0
       set({
         mode: 'music_mode',
         exitGestureProgress: 0,
+        djBoothPhase: 'idle',
       })
       syncDuckingFromStores()
 
@@ -758,11 +949,17 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
   },
 
   wakeFromMusicMode: async (viaGesture = false) => {
+    get().closeDjBooth()
     if (pendingMusicModeTimer !== null) {
       window.clearTimeout(pendingMusicModeTimer)
       pendingMusicModeTimer = null
     }
+    if (djCrossfadeDeferTimer !== null) {
+      window.clearTimeout(djCrossfadeDeferTimer)
+      djCrossfadeDeferTimer = null
+    }
     partyExitProgressRef = 0
+    djBoothHoldProgress = 0
     lastPalmsAvgY = null
     setPartyZoomLocked(false)
 
@@ -774,6 +971,7 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
     set({
       mode: 'ambient',
       exitGestureProgress: 0,
+      djBoothPhase: 'idle',
       volumeHudVisible: false,
       userPaused: true,
     })
@@ -789,26 +987,175 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
     }
   },
 
+  openDjBooth: () => {
+    const st = get()
+    if (st.mode !== 'music_mode' || st.djBoothPhase !== 'idle') return
+
+    const sessionId = ++djBoothSessionSeq
+    clearDjBoothTimers()
+    engine.playWakeChime()
+    set({ djBoothPhase: 'asking' })
+    syncDuckingFromStores()
+
+    // Pre-warm hardware microphone + WebSocket immediately while keeping PCM frames muted until Sera
+    // finishes her short prompt -> 0ms startup lag and 0% echo when it's your turn to speak!
+    const initVoice = useVoiceStore.getState()
+    initVoice.setMusicModePaused(false)
+    initVoice.setDirectBoothState(false, true)
+    void initVoice.startMic()
+
+    const avatar = useAvatarStore.getState()
+    const startedAt = Date.now()
+    let sawAsking = false
+    void avatar.triggerProactive('dj_listen_prompt', {
+      djContext: buildDjContext(st),
+    })
+
+    const waitForPromptEnd = () => {
+      if (sessionId !== djBoothSessionSeq) return
+      const cur = get()
+      if (cur.mode !== 'music_mode' || cur.djBoothPhase !== 'asking') return
+
+      const av = useAvatarStore.getState()
+      if (av.stream.status === 'playing' || av.mode === 'speaking') {
+        sawAsking = true
+      }
+      const elapsed = Date.now() - startedAt
+      const promptDone =
+        (sawAsking && !av.isRequesting && av.stream.status === 'idle' && av.mode === 'idle') ||
+        (!av.isRequesting && av.stream.status === 'idle' && elapsed >= 1800) ||
+        elapsed >= 6500
+
+      if (!promptDone) {
+        djBoothAskPollTimer = window.setTimeout(waitForPromptEnd, 110)
+        return
+      }
+
+      // Brief 80ms reverb settle -> unmute pre-warmed mic in Direct Booth mode (bypasses JEV gate!)
+      djBoothAskPollTimer = window.setTimeout(() => {
+        if (sessionId !== djBoothSessionSeq) return
+        const latest = get()
+        if (latest.mode !== 'music_mode' || latest.djBoothPhase !== 'asking') return
+
+        djBoothAskPollTimer = null
+        set({ djBoothPhase: 'listening' })
+        syncDuckingFromStores()
+
+        const voice = useVoiceStore.getState()
+        voice.setMusicModePaused(false)
+        if (voice.micStatus !== 'active' && voice.micStatus !== 'requesting') {
+          void voice.startMic()
+        }
+        voice.setDirectBoothState(true, false)
+        engine.playBoothReadyChime()
+
+        let lastVoiceActivityAt = Date.now()
+        djBoothSilenceTimer = window.setInterval(() => {
+          if (sessionId !== djBoothSessionSeq || get().djBoothPhase !== 'listening') {
+            if (djBoothSilenceTimer !== null) {
+              window.clearInterval(djBoothSilenceTimer)
+              djBoothSilenceTimer = null
+            }
+            return
+          }
+          const v = useVoiceStore.getState()
+          if (v.isHearingSpeech || v.waitingMore || v.liveTranscript.trim().length > 0) {
+            lastVoiceActivityAt = Date.now()
+          } else if (Date.now() - lastVoiceActivityAt >= DJ_BOOTH_SILENCE_TIMEOUT_MS) {
+            get().closeDjBooth()
+          }
+        }, 450)
+      }, 80)
+    }
+
+    djBoothAskPollTimer = window.setTimeout(waitForPromptEnd, 180)
+  },
+
+  closeDjBooth: () => {
+    djBoothSessionSeq++
+    clearDjBoothTimers()
+    const st = get()
+    if (st.djBoothPhase === 'idle') return
+
+    set({ djBoothPhase: 'idle' })
+    const voice = useVoiceStore.getState()
+    voice.setDirectBoothState(false, false)
+    if (st.mode === 'music_mode') {
+      voice.stopMic()
+      voice.setMusicModePaused(true)
+    }
+    syncDuckingFromStores()
+  },
+
   handleSeraPlayAction: (payload) => {
     const musicMode = payload.musicMode === true
     const rawTrack = payload.track as MusicTrack | undefined
     const rawJob = payload.job as MusicDownloadJob | undefined
     const rawQueue = payload.queue as MusicTrack[] | undefined
-    const artistLabel = typeof payload.artistLabel === 'string' && payload.artistLabel.trim() ? payload.artistLabel.trim() : null
+    const artistLabel =
+      typeof payload.artistLabel === 'string' && payload.artistLabel.trim()
+        ? payload.artistLabel.trim()
+        : null
+    const vibeKey =
+      typeof payload.vibeKey === 'string' && payload.vibeKey.trim()
+        ? payload.vibeKey.trim()
+        : null
+    const vibeLabel =
+      typeof payload.vibeLabel === 'string' && payload.vibeLabel.trim()
+        ? payload.vibeLabel.trim()
+        : null
+    const isDjSet = payload.isDjSet === true
+    const queueLabel = artistLabel ?? vibeLabel
 
-    if (rawQueue && rawQueue.length > 0 && artistLabel) {
+    if (rawQueue && rawQueue.length > 0 && queueLabel) {
       set({
         artistQueue: [...rawQueue],
         pendingArtistQueries: [],
-        artistRadioLabel: artistLabel,
+        artistRadioLabel: queueLabel,
+        ...(vibeKey ? { currentVibe: vibeKey } : {}),
+        currentVibeLabel: isDjSet ? vibeLabel : null,
       })
-    } else if (!artistLabel && rawTrack) {
-      // Explicit specific song clears any unrelated artist filter
-      set({ artistQueue: [], pendingArtistQueries: [], artistRadioLabel: null })
+      if (isDjSet) {
+        djTracksSinceBanter = 0
+        djNextBanterTarget = Math.max(3, rawQueue.length)
+      }
+    } else if (!queueLabel && rawTrack) {
+      // Explicit specific song clears any unrelated artist/set filter
+      set({
+        artistQueue: [],
+        pendingArtistQueries: [],
+        artistRadioLabel: null,
+        currentVibeLabel: null,
+        ...(vibeKey ? { currentVibe: vibeKey } : {}),
+      })
     }
 
     if (rawTrack && rawTrack.id) {
       void get().refreshLibrary()
+      // If Sera DJ is currently speaking inside active Modo Fiesta, cue the 2.1s crossfade right as
+      // her DJ intro finishes so it drops cleanly like a live club booth!
+      const alreadyInParty = get().mode === 'music_mode'
+      const avatar = useAvatarStore.getState()
+      const seraTalking = avatar.isRequesting || avatar.stream.status === 'playing' || avatar.mode === 'speaking'
+      if (alreadyInParty && seraTalking) {
+        if (djCrossfadeDeferTimer !== null) {
+          window.clearTimeout(djCrossfadeDeferTimer)
+        }
+        const deadline = Date.now() + 4500
+        const waitAndDrop = () => {
+          const av = useAvatarStore.getState()
+          const stillTalking = av.isRequesting || av.stream.status === 'playing' || av.mode === 'speaking'
+          if (!stillTalking || Date.now() >= deadline) {
+            djCrossfadeDeferTimer = null
+            particleHologram.showSkip('next', rawTrack.title)
+            void get().playTrack(rawTrack, { musicMode: true, crossfade: true })
+          } else {
+            djCrossfadeDeferTimer = window.setTimeout(waitAndDrop, 220)
+          }
+        }
+        djCrossfadeDeferTimer = window.setTimeout(waitAndDrop, 350)
+        return
+      }
       void get().playTrack(rawTrack, { musicMode })
       return
     }
@@ -870,6 +1217,31 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
     }
   },
 }))
+
+function maybeTriggerDjSkipRescue(state: MusicStoreState, skippedTitle?: string): void {
+  if (state.mode !== 'music_mode' || state.djBoothPhase !== 'idle') return
+  const now = Date.now()
+  if (skippedTitle) {
+    recentSkippedTitles = [...recentSkippedTitles.filter((t) => t !== skippedTitle), skippedTitle].slice(-6)
+  }
+  recentSkipTimestamps = [...recentSkipTimestamps.filter((ts) => now - ts <= 25_000), now]
+  if (recentSkipTimestamps.length < 2) return
+  if (now - djLastTriggerAt < DJ_SKIP_RESCUE_COOLDOWN_MS) return
+  if (partyStartedAt > 0 && now - partyStartedAt < 12_000) return
+
+  const avatar = useAvatarStore.getState()
+  if (avatar.isRequesting || avatar.mode !== 'idle' || avatar.stream.status !== 'idle') return
+
+  const skipStreak = recentSkipTimestamps.length
+  recentSkipTimestamps = []
+  djLastTriggerAt = now
+  djTracksSinceBanter = 0
+  djNextBanterTarget = pickNextDjTarget()
+
+  void avatar.triggerProactive('dj_skip_rescue', {
+    djContext: buildDjContext(state, { skipStreak }),
+  })
+}
 
 const activeLyricsWatchers = new Set<string>()
 

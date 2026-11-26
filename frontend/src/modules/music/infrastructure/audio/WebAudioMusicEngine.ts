@@ -145,7 +145,8 @@ export class WebAudioMusicEngine {
 
   private computeTargetGain(): number {
     if (this.mode === 'music_mode') {
-      return Math.max(0.1, Math.min(2.0, this.partyVolume))
+      const baseParty = Math.max(0.1, Math.min(2.0, this.partyVolume))
+      return this.ducked ? Math.max(0.14, baseParty * 0.25) : baseParty
     }
     const ambientCap = this.micOpen && !this.headphonesMode ? 0.34 : 0.85
     const effective = Math.min(this.userVolume, ambientCap)
@@ -164,7 +165,7 @@ export class WebAudioMusicEngine {
     if (!this.ctx || !this.masterGain || !this.voicePocketEq) return
     const now = this.ctx.currentTime
     const targetGain = this.computeTargetGain()
-    const targetEqDb = this.mode === 'music_mode' ? 0 : this.ducked ? -7.5 : 0
+    const targetEqDb = this.ducked ? -7.5 : 0
     const rampSec = fast ? 0.16 : this.ducked ? 0.18 : 0.85
 
     this.masterGain.gain.cancelScheduledValues(now)
@@ -335,6 +336,32 @@ export class WebAudioMusicEngine {
       gain.connect(this.ctx.destination)
       osc.start(now + idx * 0.085)
       osc.stop(now + idx * 0.085 + 0.26)
+    })
+  }
+
+  /** Crisp soft mic-open ping when Sera finishes asking in DJ Booth and starts listening directly. */
+  playBoothReadyChime(): void {
+    if (!this.ensureGraph() || !this.ctx) return
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume()
+    }
+    const now = this.ctx.currentTime
+    const freqs = [739.99, 1108.73] // F#5 -> C#6
+    freqs.forEach((freq, idx) => {
+      if (!this.ctx) return
+      const osc = this.ctx.createOscillator()
+      const gain = this.ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, now + idx * 0.065)
+
+      gain.gain.setValueAtTime(0.0001, now + idx * 0.065)
+      gain.gain.exponentialRampToValueAtTime(0.11, now + idx * 0.065 + 0.015)
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.065 + 0.16)
+
+      osc.connect(gain)
+      gain.connect(this.ctx.destination)
+      osc.start(now + idx * 0.065)
+      osc.stop(now + idx * 0.065 + 0.18)
     })
   }
 

@@ -1,3 +1,5 @@
+import { NEUTRAL_FACIAL_EXPRESSION } from '../../domain/FacialEmotionStabilizer'
+import type { FacialExpressionSnapshot } from '../../domain/FacialEmotionStabilizer'
 import {
   IDLE_DUAL_PINCH,
   IDLE_PINCH_ANCHOR,
@@ -32,6 +34,8 @@ let latestPrimaryHand: PinchAnchor = IDLE_PINCH_ANCHOR
 let latestTankControl: TankControlSnapshot = IDLE_TANK_CONTROL
 let latestTwoPalmsUp: TwoPalmsUpSnapshot = IDLE_TWO_PALMS_UP
 let latestDjGesture: DjCrossfadeGesture = 'none'
+let latestDjBoothCall = false
+let latestFacialExpression: FacialExpressionSnapshot = NEUTRAL_FACIAL_EXPRESSION
 
 /**
  * Lock-free 60 FPS accumulator decoupling local MediaPipe hand gestures
@@ -132,10 +136,28 @@ export function readDjGestureState(): DjCrossfadeGesture {
   return latestDjGesture
 }
 
+export function publishDjBoothCallState(active: boolean): void {
+  latestDjBoothCall = active
+}
+
+export function readDjBoothCallState(): boolean {
+  return latestDjBoothCall
+}
+
+export function publishFacialExpressionState(snapshot: FacialExpressionSnapshot): void {
+  latestFacialExpression = snapshot
+}
+
+export function readFacialExpressionState(): FacialExpressionSnapshot {
+  return latestFacialExpression
+}
+
 export function resetDualPinchState(): void {
   latestDualPinch = IDLE_DUAL_PINCH
   latestPrimaryHand = IDLE_PINCH_ANCHOR
   latestTankControl = IDLE_TANK_CONTROL
   latestTwoPalmsUp = IDLE_TWO_PALMS_UP
   latestDjGesture = 'none'
+  latestDjBoothCall = false
+  latestFacialExpression = NEUTRAL_FACIAL_EXPRESSION
 }

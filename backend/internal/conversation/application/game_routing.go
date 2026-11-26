@@ -140,10 +140,23 @@ func resolveGameRouting(
 	proactiveTrigger string,
 ) GameRoutingDecision {
 	trigger := strings.TrimSpace(proactiveTrigger)
-	if trigger == "game_over" {
+	if trigger == "game_over" || trigger == "game_callout" {
 		return GameRoutingDecision{
 			InjectGamePrompt: true,
-			Verdict:          domain.GameRouteVerdict{Source: "deterministic:game_over", IsGameRelated: 1.0},
+			Verdict:          domain.GameRouteVerdict{Source: "deterministic:" + trigger, IsGameRelated: 1.0},
+		}
+	}
+	if trigger == "dj_listen_prompt" {
+		return GameRoutingDecision{
+			InjectMusicPrompt: true,
+			Verdict:           domain.GameRouteVerdict{Source: "deterministic:dj_listen_prompt", WantsMusicControl: 1.0},
+		}
+	}
+	if trigger == "dj_banter" || trigger == "dj_skip_rescue" {
+		return GameRoutingDecision{
+			InjectMusicPrompt: true,
+			AllowMusicTools:   true,
+			Verdict:           domain.GameRouteVerdict{Source: "deterministic:" + trigger, WantsMusicControl: 1.0},
 		}
 	}
 	if trigger == "approach_callout" || trigger == "silent_stare_tease" {

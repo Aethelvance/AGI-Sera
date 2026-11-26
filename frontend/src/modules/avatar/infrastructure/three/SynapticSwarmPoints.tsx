@@ -47,6 +47,16 @@ export function SynapticSwarmPoints() {
   const arcMaterialRef = useRef<THREE.ShaderMaterial>(null)
   const arcEngineRef = useRef<SynapticArcEngine | null>(null)
   const inGameOverlayRef = useRef<InGameParticleOverlay>(new InGameParticleOverlay())
+  const prevParticleStageRef = useRef<'cloud' | 'game' | 'hologram' | 'karaoke'>('cloud')
+  const lastGameActiveAtRef = useRef<number>(-10)
+  const gameSnapshotRef = useRef<{ pos: Float32Array; meta: Float32Array } | null>(null)
+  const scratchRef = useRef({
+    invGroupQ: new THREE.Quaternion(),
+    relCamQ: new THREE.Quaternion(),
+    right: new THREE.Vector3(),
+    up: new THREE.Vector3(),
+    forward: new THREE.Vector3(),
+  })
 
   const dynamicsRef = useRef({
     level: 0,
@@ -268,12 +278,15 @@ export function SynapticSwarmPoints() {
     // Step active 14k-particle mode (Priority: Mini-Game > 3D Particle Hologram > 3D Karaoke > Synaptic Cloud)
     const activeGame = getActiveGameEngine()
     const gameActive = activeGame.isActive()
-    const hologramActive = !gameActive && particleHologram.isActive()
+    let hologramActive = !gameActive && particleHologram.isActive()
     const karaoke = getKaraokeEngine()
     const partyActive = music.musicMode && !gameActive
     const exitProgress = partyActive ? getPartyExitProgress() : 0
-    const karaokeActive =
-      partyActive && !hologramActive && (karaoke.hasLyrics() || karaoke.getVisualBlend() > 0.002)
+    const musicTimeMs = partyActive ? getMusicPlaybackTimeMs() : 0
+    const karaokeHasStageGlyph = partyActive && karaoke.hasVisibleGlyphAt(musicTimeMs)
+    const karaokeReadyBehind = partyActive && (karaoke.hasLyrics() || karaoke.getVisualBlend() > 0.002)
+    let karaokeActive = !hologramActive && karaokeReadyBehind
+    let directHandoffBlendLock = false
 
     const currentPartyBlend = shader.uniforms.uPartyBlend.value as number
     const targetPartyBlend = partyActive && !isActivelySpeaking ? 1 : 0
@@ -281,6 +294,9 @@ export function SynapticSwarmPoints() {
       currentPartyBlend + (targetPartyBlend - currentPartyBlend) * Math.min(1, safeDelta * 4.5)
     shader.uniforms.uPartyBlend.value = Math.abs(nextPartyBlend) < 0.001 ? 0 : nextPartyBlend
     shader.uniforms.uPartyExit.value = exitProgress
+
+    const prevStage = prevParticleStageRef.current
+    const currentGameBlend = shader.uniforms.uGameBlend.value as number
 
     if (gameActive) {
       const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
@@ -308,50 +324,132 @@ export function SynapticSwarmPoints() {
       } else {
         inGameOverlayRef.current.reset()
       }
+      // Keep a fresh snapshot while game visuals are opaque so Game -> Leaderboard morphs directly!
+      if (activeGame.getVisualBlend() > 0.55) {
+        if (!gameSnapshotRef.current) {
+          gameSnapshotRef.current = {
+            pos: new Float32Array(posArr.length),
+            meta: new Float32Array(metaArr.length),
+          }
+        }
+        gameSnapshotRef.current.pos.set(posArr)
+        gameSnapshotRef.current.meta.set(metaArr)
+        lastGameActiveAtRef.current = nextTime
+      }
       gamePosAttr.needsUpdate = true
       gameColAttr.needsUpdate = true
       gameMetaAttr.needsUpdate = true
+      prevParticleStageRef.current = 'game'
     } else {
       inGameOverlayRef.current.reset()
-      if (hologramActive) {
+      if (hologramActive || karaokeActive) {
         const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
         const gameColAttr = pointsGeometry.getAttribute('aGameColor') as THREE.BufferAttribute
         const gameMetaAttr = pointsGeometry.getAttribute('aGameMeta') as THREE.BufferAttribute
-        particleHologram.step(
-          safeDelta,
-          isActivelySpeaking || isThinking,
-          music.bass,
-          gamePosAttr.array as Float32Array,
-          gameColAttr.array as Float32Array,
-          gameMetaAttr.array as Float32Array,
-        )
-        if (particleHologram.getVisualBlend() > 0.002) {
-          gamePosAttr.needsUpdate = true
-          gameColAttr.needsUpdate = true
-          gameMetaAttr.needsUpdate = true
+        const posArr = gamePosAttr.array as Float32Array
+        const colArr = gameColAttr.array as Float32Array
+        const metaArr = gameMetaAttr.array as Float32Array
+
+        // Compute current camera right/up/forward basis in groupRef's local 3D coordinate space
+        const sc = scratchRef.current
+        if (groupRef.current) {
+          sc.invGroupQ.copy(groupRef.current.quaternion).invert()
+          sc.relCamQ.copy(sc.invGroupQ).multiply(state.camera.quaternion)
+        } else {
+          sc.relCamQ.copy(state.camera.quaternion)
         }
-      } else if (karaokeActive) {
-        const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
-        const gameColAttr = pointsGeometry.getAttribute('aGameColor') as THREE.BufferAttribute
-        const gameMetaAttr = pointsGeometry.getAttribute('aGameMeta') as THREE.BufferAttribute
-        karaoke.step(
-          safeDelta,
-          getMusicPlaybackTimeMs(),
-          music.bass,
-          music.mid,
-          music.treble,
-          exitProgress,
-          gamePosAttr.array as Float32Array,
-          gameColAttr.array as Float32Array,
-          gameMetaAttr.array as Float32Array,
-        )
-        if (karaoke.getVisualBlend() > 0.002) {
-          gamePosAttr.needsUpdate = true
-          gameColAttr.needsUpdate = true
-          gameMetaAttr.needsUpdate = true
+        sc.right.set(1, 0, 0).applyQuaternion(sc.relCamQ).normalize()
+        sc.up.set(0, 1, 0).applyQuaternion(sc.relCamQ).normalize()
+        sc.forward.set(0, 0, 1).applyQuaternion(sc.relCamQ).normalize()
+        const camBasis = {
+          rx: sc.right.x,
+          ry: sc.right.y,
+          rz: sc.right.z,
+          ux: sc.up.x,
+          uy: sc.up.y,
+          uz: sc.up.z,
+          fx: sc.forward.x,
+          fy: sc.forward.y,
+          fz: sc.forward.z,
         }
-        useMusicStore.getState().syncKaraokePreview(karaoke.getPreview())
+
+        // Direct incoming morph into Hologram from Karaoke (Volume / Skip / Download) or Game (Leaderboard)!
+        if (hologramActive && prevStage !== 'hologram') {
+          if (prevStage === 'karaoke' && currentGameBlend > 0.2) {
+            particleHologram.adoptExternalPositions(posArr, metaArr, camBasis, Math.max(0.96, currentGameBlend))
+            directHandoffBlendLock = true
+          } else if (
+            gameSnapshotRef.current &&
+            (prevStage === 'game' || nextTime - lastGameActiveAtRef.current <= 2.2)
+          ) {
+            particleHologram.adoptExternalPositions(
+              gameSnapshotRef.current.pos,
+              gameSnapshotRef.current.meta,
+              camBasis,
+              0.96,
+            )
+            gameSnapshotRef.current = null
+            directHandoffBlendLock = true
+          }
+        }
+
+        if (hologramActive) {
+          if (karaokeReadyBehind) {
+            karaoke.syncBackgroundClock(musicTimeMs)
+            useMusicStore.getState().syncKaraokePreview(karaoke.getPreview())
+          }
+
+          const handedOffToKaraoke = particleHologram.step(
+            safeDelta,
+            isActivelySpeaking || isThinking,
+            music.bass,
+            posArr,
+            colArr,
+            metaArr,
+            camBasis,
+            karaokeHasStageGlyph,
+          )
+
+          if (handedOffToKaraoke && karaokeHasStageGlyph) {
+            // Zero-cloud-bounce handoff: Volume / Skip ▶▶ / Download Ring melts directly into 3D Karaoke!
+            hologramActive = false
+            karaokeActive = true
+            karaoke.adoptExternalPositions(posArr, metaArr, camBasis, Math.max(0.96, currentGameBlend))
+            directHandoffBlendLock = true
+          } else if (particleHologram.getVisualBlend() > 0.002) {
+            gamePosAttr.needsUpdate = true
+            gameColAttr.needsUpdate = true
+            gameMetaAttr.needsUpdate = true
+          }
+        }
+
+        if (karaokeActive) {
+          karaoke.step(
+            safeDelta,
+            musicTimeMs,
+            music.bass,
+            music.mid,
+            music.treble,
+            exitProgress,
+            posArr,
+            colArr,
+            metaArr,
+            camBasis,
+          )
+          if (karaoke.getVisualBlend() > 0.002) {
+            gamePosAttr.needsUpdate = true
+            gameColAttr.needsUpdate = true
+            gameMetaAttr.needsUpdate = true
+          }
+          useMusicStore.getState().syncKaraokePreview(karaoke.getPreview())
+        }
       }
+
+      prevParticleStageRef.current = hologramActive
+        ? 'hologram'
+        : karaokeActive
+          ? 'karaoke'
+          : 'cloud'
     }
 
     const targetGameBlend = gameActive
@@ -361,9 +459,9 @@ export function SynapticSwarmPoints() {
         : karaokeActive
           ? karaoke.getVisualBlend()
           : 0
-    const currentGameBlend = shader.uniforms.uGameBlend.value as number
-    const nextGameBlend =
-      currentGameBlend + (targetGameBlend - currentGameBlend) * Math.min(1, safeDelta * 9.0)
+    const nextGameBlend = directHandoffBlendLock
+      ? Math.max(currentGameBlend, targetGameBlend)
+      : currentGameBlend + (targetGameBlend - currentGameBlend) * Math.min(1, safeDelta * 9.0)
     shader.uniforms.uGameBlend.value = Math.abs(nextGameBlend) < 0.001 ? 0 : nextGameBlend
 
     // Step the organic electric lightning engine & sync illuminated cluster flares into the cloud
@@ -405,11 +503,16 @@ export function SynapticSwarmPoints() {
     }
 
     if (groupRef.current) {
-      if (nextGameBlend > 0.02) {
-        // Lock arena & 3D particle score squarely facing the player camera
+      if (gameActive || hologramActive) {
+        // Lock arcade games & 3D particle holograms squarely facing the camera
         const levelRate = 1 - Math.exp(-8.5 * safeDelta)
         groupRef.current.rotation.y += (0 - groupRef.current.rotation.y) * levelRate
         groupRef.current.rotation.x += (0 - groupRef.current.rotation.x) * levelRate
+      } else if (karaokeActive && nextGameBlend > 0.02) {
+        // Keep the 3D stage physically rock-solid while the camera orbits freely in 360° around anchored verses
+        const settleRate = 1 - Math.exp(-3.5 * safeDelta)
+        groupRef.current.rotation.y += (0 - groupRef.current.rotation.y) * settleRate
+        groupRef.current.rotation.x += (0 - groupRef.current.rotation.x) * settleRate
       } else {
         // Gentle energized rotation so cloud + electric arcs rotate in exact lockstep without feeling like a spinner
         const baseSpin = 0.045 + d.thinking * 0.048

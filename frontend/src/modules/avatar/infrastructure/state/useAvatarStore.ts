@@ -1,9 +1,15 @@
 import { create } from 'zustand'
 import type { LeaderboardByGame, SwarmGameId } from '../../../game/domain/LeaderboardTypes'
 import { getActiveGameEngine } from '../../../game/infrastructure/state/gameRuntime'
-import { registerGameOverReporter, useGameStore } from '../../../game/infrastructure/state/useGameStore'
+import {
+  registerDifficultyBoostProvider,
+  registerGameCalloutReporter,
+  registerGameOverReporter,
+  useGameStore,
+} from '../../../game/infrastructure/state/useGameStore'
 import type { MusicControlAction } from '../../../music/domain/MusicTypes'
 import { useMusicStore } from '../../../music/infrastructure/state/useMusicStore'
+import { readFacialExpressionState } from '../../../vision/infrastructure/state/gestureBridge'
 import { useVisionStore } from '../../../vision/infrastructure/state/useVisionStore'
 import { AskSeraUseCase } from '../../application/AskSeraUseCase'
 import { IDLE_AUDIO_STREAM_SNAPSHOT } from '../../domain/AudioStreamPort'
@@ -11,9 +17,13 @@ import type { AudioStreamSnapshot } from '../../domain/AudioStreamPort'
 import type {
   ClientActionEvent,
   ConversationMessage,
+  DJContextPayload,
+  GameCalloutPayload,
   GameOverPayload,
   LiveGameContext,
+  ProactiveContextExtras,
   ProactiveTrigger,
+  SessionMoodSnapshot,
 } from '../../domain/ConversationPort'
 import { DEFAULT_SWARM_MOTION, DEFAULT_SWARM_VISUAL } from '../../domain/SwarmState'
 import type {
@@ -31,6 +41,8 @@ const askSeraUseCase = new AskSeraUseCase(
 )
 
 let activeAbortController: AbortController | null = null
+let lastSeraSpeechEndedAt = 0
+let wasStreamPlaying = false
 
 function parseSwarmGameId(raw: unknown): SwarmGameId {
   if (raw === 'neon_pong') return 'neon_pong'
@@ -102,14 +114,18 @@ interface AvatarStoreState {
   previewSubtitle: string | null
   errorMessage: string | null
   lastUserActivityAt: number
+  sessionMood: SessionMoodSnapshot | null
   motion: SwarmMotionParams
   visual: SwarmVisualConfig
   setMode: (mode: AvatarMode) => void
   setMotion: (partial: Partial<SwarmMotionParams>) => void
   setVisual: (partial: Partial<SwarmVisualConfig>) => void
   resetVisual: () => void
-  askSera: (prompt: string) => Promise<void>
-  triggerProactive: (trigger: ProactiveTrigger, lyricsReadyTitle?: string) => Promise<void>
+  askSera: (prompt: string, djContext?: DJContextPayload) => Promise<void>
+  triggerProactive: (
+    trigger: ProactiveTrigger,
+    extrasOrTitle?: string | ProactiveContextExtras,
+  ) => Promise<void>
   reportGameOver: (result: GameOverPayload) => Promise<void>
   stopConversation: () => void
   sampleVoice: () => VoiceSignal
@@ -117,12 +133,17 @@ interface AvatarStoreState {
 
 export const useAvatarStore = create<AvatarStoreState>((set, get) => {
   askSeraUseCase.subscribeStream((snapshot) => {
+    const isNowPlaying = snapshot.status === 'playing'
+    if (wasStreamPlaying && !isNowPlaying) {
+      lastSeraSpeechEndedAt = Date.now()
+    }
+    wasStreamPlaying = isNowPlaying
     const { isRequesting } = get()
     set({
       stream: snapshot,
       previewSubtitle: snapshot.currentSentence ?? (isRequesting ? get().previewSubtitle : null),
       mode:
-        snapshot.status === 'playing'
+        isNowPlaying
           ? 'speaking'
           : isRequesting
             ? 'thinking'
@@ -138,6 +159,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
     previewSubtitle: null,
     errorMessage: null,
     lastUserActivityAt: 0,
+    sessionMood: null,
     motion: DEFAULT_SWARM_MOTION,
     visual: DEFAULT_SWARM_VISUAL,
 
@@ -159,7 +181,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
 
     resetVisual: () => set({ visual: DEFAULT_SWARM_VISUAL }),
 
-    askSera: async (rawPrompt) => {
+    askSera: async (rawPrompt, djContext) => {
       const prompt = rawPrompt.trim()
       if (!prompt) return
 
@@ -213,7 +235,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
             onSentencePreview: (text) => {
               set({ previewSubtitle: text })
             },
-            onComplete: (fullText) => {
+            onComplete: (fullText, mood) => {
               const updatedHistory: ConversationMessage[] = [
                 ...previousHistory,
                 { role: 'user' as const, text: prompt },
@@ -224,6 +246,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
                 history: updatedHistory,
                 isRequesting: false,
                 mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+                ...(mood ? { sessionMood: mood } : {}),
               })
             },
             onError: (message) => {
@@ -239,6 +262,16 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           undefined,
           liveGameContext,
           useGameStore.getState().lastPlayerName || undefined,
+          (() => {
+            const face = readFacialExpressionState()
+            const hasFace =
+              face.calibrated && face.state !== 'neutro' && face.confidence >= 0.55
+            if (!djContext && !hasFace) return undefined
+            return {
+              ...(djContext ? { djContext } : {}),
+              ...(hasFace ? { facialExpression: face } : {}),
+            }
+          })(),
         )
       } catch (error) {
         if (controller.signal.aborted) {
@@ -264,11 +297,21 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
       }
     },
 
-    triggerProactive: async (trigger, lyricsReadyTitle) => {
+    triggerProactive: async (trigger, extrasOrTitle) => {
       const current = get()
       if (current.isRequesting || current.stream.status === 'playing' || current.mode !== 'idle') {
         return
       }
+      // For spontaneous in-game callouts, leave a short natural breath after her previous speech
+      // so Sera never interrupts or steps over her own voice.
+      if (trigger === 'game_callout' && Date.now() - lastSeraSpeechEndedAt < 2400) {
+        return
+      }
+
+      const extras: ProactiveContextExtras | undefined =
+        typeof extrasOrTitle === 'string'
+          ? { lyricsReadyTitle: extrasOrTitle }
+          : extrasOrTitle
 
       const controller = new AbortController()
       activeAbortController = controller
@@ -300,7 +343,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
             onSentencePreview: (text) => {
               set({ previewSubtitle: text })
             },
-            onComplete: (fullText) => {
+            onComplete: (fullText, mood) => {
               const updatedHistory: ConversationMessage[] = [
                 ...previousHistory,
                 ...(fullText ? [{ role: 'assistant' as const, text: fullText }] : []),
@@ -310,6 +353,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
                 history: updatedHistory,
                 isRequesting: false,
                 mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+                ...(mood ? { sessionMood: mood } : {}),
               })
             },
             onError: () => {
@@ -323,8 +367,8 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           trigger,
           undefined,
           undefined,
-          undefined,
-          lyricsReadyTitle,
+          useGameStore.getState().lastPlayerName || undefined,
+          extras,
         )
       } catch {
         // Proactive callouts fail silently so they never interrupt UX
@@ -373,7 +417,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
             onSentencePreview: (text) => {
               set({ previewSubtitle: text })
             },
-            onComplete: (fullText) => {
+            onComplete: (fullText, mood) => {
               const updatedHistory: ConversationMessage[] = [
                 ...previousHistory,
                 ...(fullText ? [{ role: 'assistant' as const, text: fullText }] : []),
@@ -383,6 +427,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
                 history: updatedHistory,
                 isRequesting: false,
                 mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+                ...(mood ? { sessionMood: mood } : {}),
               })
             },
             onError: () => {
@@ -429,3 +474,9 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
 })
 
 registerGameOverReporter((result) => useAvatarStore.getState().reportGameOver(result))
+registerGameCalloutReporter((callout: GameCalloutPayload) =>
+  useAvatarStore.getState().triggerProactive('game_callout', { gameCallout: callout }),
+)
+registerDifficultyBoostProvider(
+  () => useAvatarStore.getState().sessionMood?.difficultyBoost ?? 0,
+)

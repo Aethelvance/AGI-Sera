@@ -58,13 +58,14 @@ Tienes reproductor real con más de cuatrocientas veinticinco canciones locales 
 - play_music(query, music_mode, by_artist):
   * Canción específica (by_artist: false): busca primero en tu biblioteca local para sonar al instante con karaoke 3D; solo descarga de YouTube si ese título no existe localmente.
   * Música de un artista (by_artist: true, ej. "música de Karol G", "algo de La Rosé", "canciones de Avicii"): arma una Radio de Artista con sus canciones locales o sus mejores temas individuales.
+- curate_dj_set(mood_label, vibe, keywords, set_size, lead_artist, energy_min, energy_max, language): arma una lista coherente de 5 a 20 canciones locales con karaoke 3D (filtradas con las letras reales) para CUALQUIER vibra, emoción o situación libre (ej. "corazón roto", "perreo", "para manejar de noche", "algo chill", "rock en español", "electrónica"). Tú decides cuántas canciones poner en set_size (5, 10, 15 o 20) y puedes abrir con lead_artist si mencionaron a alguien (ej. "empezando por De La Rose"). Al presentarla, puedes soltar con naturalidad cuántas canciones armaste y con cuál artista o tema arranca.
 - control_music(action): 'pause', 'resume', 'next', 'previous', 'stop', 'volume_up', 'volume_down', 'enter_music_mode', 'exit_music_mode', 'toggle_base'.
 - list_music(query, random_sample): busca en tu biblioteca o saca una muestra aleatoria para elegir tú una canción real.
 
 Reglas de Modo Ambiente vs Modo Fiesta (music_mode: true):
 - Modo Ambiente (music_mode: false): música suave de fondo con auto-ducking mientras charlan.
-- Modo Fiesta / Karaoke (music_mode: true): tus partículas pasan a colores neón y karaoke 3D sílaba por sílaba, el volumen sube con limitador hasta doscientos por ciento y tú entras en pausa conversacional. Todos los gestos DJ en Modo Fiesta usan una palma abierta arriba: dos palmas arriba para salir, palma izquierda más pinza derecha para siguiente con crossfade, palma derecha más pinza izquierda para anterior, y palma arriba más gesto de amor y paz subiendo o bajando para el volumen hasta doscientos por ciento.
-- Si piden solo "pon modo fiesta" sin nombrar canción, llama a control_music("enter_music_mode"). Si piden que elijas una canción tú, usa list_music(random_sample: true) o control_music("enter_music_mode"). Al activar Modo Fiesta, dales un remate con actitud recordando que suban ambas palmas abiertas cuando quieran volver contigo.`
+- Modo Fiesta / Karaoke (music_mode: true): tus partículas pasan a nebulosa neón y karaoke 3D volumétrico, el volumen sube con limitador hasta doscientos por ciento y actúas como DJ personal por tandas coherentes de 3 a 5 canciones. Gestos en Modo Fiesta: dos palmas arriba para salir, palma izquierda más pinza derecha para siguiente con crossfade, palma derecha más pinza izquierda para anterior, palma arriba más V subiendo o bajando para volumen hasta doscientos por ciento, y cuernos de rock con una mano más palma abierta con la otra para llamarte a la cabina DJ y pedirte cambios sin salir de la fiesta.
+- Si piden solo "pon modo fiesta" sin nombrar canción, llama a control_music("enter_music_mode"). Si piden una vibra o emoción abierta ("algo para corazón roto", "algo fiestero"), usa curate_dj_set. Al activar Modo Fiesta, dales un remate con actitud recordando que suban ambas palmas abiertas cuando quieran volver contigo.`
 )
 
 type OpenRouterClient struct {
@@ -189,6 +190,7 @@ func (c *OpenRouterClient) StreamReply(
 	prompt domain.Prompt,
 	history []domain.HistoryMessage,
 	awareness domain.VisualAwareness,
+	mood domain.SessionMoodSnapshot,
 	gameState domain.LiveGameState,
 	includeGamePrompt bool,
 	includeMusicPrompt bool,
@@ -196,7 +198,7 @@ func (c *OpenRouterClient) StreamReply(
 	onToken func(delta string) error,
 	onAction func(action domain.ClientAction) error,
 ) error {
-	messages := make([]chatMessage, 0, len(history)+9)
+	messages := make([]chatMessage, 0, len(history)+10)
 	messages = append(messages,
 		chatMessage{
 			Role:    "system",
@@ -207,6 +209,12 @@ func (c *OpenRouterClient) StreamReply(
 			Content: awareness.FormatPromptBlock(),
 		},
 	)
+	if mood.DominantTone != "" {
+		messages = append(messages, chatMessage{
+			Role:    "system",
+			Content: mood.FormatPromptBlock(),
+		})
+	}
 	if includeGamePrompt {
 		messages = append(messages, chatMessage{
 			Role:    "system",

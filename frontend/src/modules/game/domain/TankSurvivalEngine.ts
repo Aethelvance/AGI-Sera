@@ -285,6 +285,7 @@ export class TankSurvivalEngine implements SwarmMiniGame {
   private elapsed = 0
   private phaseTimer = 0
   private spawnTimer = 0.8
+  private difficultyBoost = 0
   private screenShake = 0
   private rngState = 1990
   private finishedSummary: GameOverSummary | null = null
@@ -462,7 +463,13 @@ export class TankSurvivalEngine implements SwarmMiniGame {
     return { x: this.playerX, y: this.playerY, col: this.curCol, row: this.curRow }
   }
 
-  start(playerName: string, currentTopScore = 0, seedPositions?: Float32Array): void {
+  start(
+    playerName: string,
+    currentTopScore = 0,
+    seedPositions?: Float32Array,
+    difficultyBoost = 0,
+  ): void {
+    this.difficultyBoost = Math.max(0, Math.min(1, difficultyBoost))
     this.phase = 'playing'
     this.playerName = playerName.trim() || 'Comandante'
     this.topScore = Math.max(0, currentTopScore)
@@ -934,7 +941,7 @@ export class TankSurvivalEngine implements SwarmMiniGame {
     this.spawnTimer -= dt
     if (this.spawnTimer <= 0) {
       this.spawnEnemyTank()
-      const baseCd = Math.max(1.25, 3.2 - (this.wave - 1) * 0.28)
+      const baseCd = Math.max(1.15, 3.2 - (this.wave - 1) * 0.28) * (1 - this.difficultyBoost * 0.18)
       this.spawnTimer = baseCd * (0.85 + this.nextRand() * 0.3)
     }
 

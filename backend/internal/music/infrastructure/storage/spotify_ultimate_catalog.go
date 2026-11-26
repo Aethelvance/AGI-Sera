@@ -92,11 +92,8 @@ print(json.dumps([dict(r) for r in rows], ensure_ascii=False))`
 
 	lyricsMatched := 0
 	for _, r := range rows {
-		fp := strings.TrimSpace(r.FilePath)
+		fp := resolveAudioFile(c.storageDir, r.FilePath)
 		if fp == "" {
-			continue
-		}
-		if _, err := os.Stat(fp); err != nil {
 			continue
 		}
 
@@ -151,6 +148,31 @@ print(json.dumps([dict(r) for r in rows], ensure_ascii=False))`
 
 	log.Printf("[music] mounted SpotifyUltimate read-only catalog: %d tracks (%d with syllable-synced lyrics)", len(tracks), lyricsMatched)
 	return nil
+}
+
+func resolveAudioFile(storageDir, rawPath string) string {
+	raw := strings.TrimSpace(rawPath)
+	if raw == "" {
+		return ""
+	}
+	base := filepath.Base(raw)
+	if base != "" && base != "." && base != string(filepath.Separator) && storageDir != "" {
+		localCandidates := []string{
+			filepath.Join(storageDir, "library", "tracks", base),
+			filepath.Join(storageDir, "tracks", base),
+			filepath.Join(storageDir, "audio", base),
+			filepath.Join(storageDir, base),
+		}
+		for _, cand := range localCandidates {
+			if _, err := os.Stat(cand); err == nil {
+				return cand
+			}
+		}
+	}
+	if _, err := os.Stat(raw); err == nil {
+		return raw
+	}
+	return ""
 }
 
 func resolveLyricFile(lyricsDir, spotifyID, contentHash, trackID string) string {

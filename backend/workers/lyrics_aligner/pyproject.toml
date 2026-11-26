@@ -1,0 +1,16 @@
+[project]
+name = "sera-lyrics-aligner"
+version = "0.1.0"
+description = "On-demand Studio Karaoke Aligner (HTDemucs vocal separation + MMS-FA CTC Viterbi + Anti-Hallucination Whisper fallback) with zero idle VRAM."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "torch>=2.4.0",
+  "torchaudio>=2.4.0",
+  "soundfile>=0.12.1",
+  "numpy>=1.26.0,<2.3.0",
+  "audio-separator[gpu]>=0.28.0",
+  "audioread>=3.0.0",
+  "faster-whisper>=1.1.0",
+  "nvidia-cublas-cu12>=12.4.0",
+  "nvidia-cudnn-cu12>=9.1.0",
+]

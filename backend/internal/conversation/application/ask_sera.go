@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"time"
 
 	"agi-sera/backend/internal/conversation/domain"
 )
@@ -15,16 +16,21 @@ type AskSeraInput struct {
 	Prompt           string
 	History          []domain.HistoryMessage
 	Voice            string
-	ProactiveTrigger string                  // optional: "approach_callout" | "silent_stare_tease" | "game_over" | "lyrics_ready"
-	KnownPlayerName  string                  // optional: remembers the active session player's name across matches
-	LyricsReadyTitle string                  // populated when ProactiveTrigger == "lyrics_ready"
-	GameResult       *domain.GameOverContext // populated when ProactiveTrigger == "game_over"
-	GameState        *domain.LiveGameState   // populated while a swarm spaceship match is in progress
+	ProactiveTrigger string                     // optional: "approach_callout" | "silent_stare_tease" | "game_over" | "game_callout" | "lyrics_ready" | "dj_listen_prompt" | "dj_banter" | "dj_skip_rescue"
+	KnownPlayerName  string                     // optional: remembers the active session player's name across matches
+	LyricsReadyTitle string                     // populated when ProactiveTrigger == "lyrics_ready"
+	GameResult       *domain.GameOverContext    // populated when ProactiveTrigger == "game_over"
+	GameCallout      *domain.GameCalloutContext // populated when ProactiveTrigger == "game_callout"
+	DJContext        *domain.DJContext          // populated when ProactiveTrigger == "dj_banter" | "dj_skip_rescue"
+	GameState        *domain.LiveGameState      // populated while a swarm spaceship match is in progress
+	FacialExpression *domain.FacialExpression   // stabilized browser MediaPipe FaceLandmarker cue
+	VocalProsody     *domain.VocalProsody       // real-time CPU vocal prosody cue from STT worker
 }
 
 type allowlistToolExecutor struct {
-	inner   domain.ToolExecutorPort
-	allowed map[string]bool
+	inner          domain.ToolExecutorPort
+	allowed        map[string]bool
+	localOnlyMusic bool
 }
 
 func (f allowlistToolExecutor) Definitions() []domain.ToolDefinition {
@@ -45,6 +51,9 @@ func (f allowlistToolExecutor) Execute(ctx context.Context, call domain.ToolCall
 			Name:       call.Name,
 			OutputJSON: `{"ok":false,"error":"Herramienta no permitida en el estado actual. Responde directamente en texto natural."}`,
 		}, nil
+	}
+	if f.localOnlyMusic {
+		ctx = domain.WithLocalOnlyMusic(ctx)
 	}
 	return f.inner.Execute(ctx, call)
 }
@@ -110,9 +119,11 @@ type AskSeraUseCase struct {
 	tts                 domain.SpeechSynthesizerPort
 	visualProvider      domain.VisualContextProviderPort
 	leaderboardProvider domain.LeaderboardSummaryProviderPort
+	djCatalogProvider   domain.DJCatalogProviderPort
 	gameRouter          domain.GameRouterPort
 	tools               domain.ToolExecutorPort
 	speech              domain.SpeechOptions
+	mood                *domain.SessionMoodEngine
 }
 
 func NewAskSeraUseCase(
@@ -132,7 +143,21 @@ func NewAskSeraUseCase(
 		gameRouter:          gameRouter,
 		tools:               tools,
 		speech:              speech,
+		mood:                domain.NewSessionMoodEngine(time.Now()),
 	}
+}
+
+// CurrentMood returns Sera's current homeostatic internal session mood snapshot.
+func (uc *AskSeraUseCase) CurrentMood() domain.SessionMoodSnapshot {
+	if uc.mood == nil {
+		return domain.NewSessionMoodEngine(time.Now()).Snapshot(time.Now())
+	}
+	return uc.mood.Snapshot(time.Now())
+}
+
+// SetDJCatalogProvider injects the read-only local karaoke track sampler for Sera's DJ role.
+func (uc *AskSeraUseCase) SetDJCatalogProvider(provider domain.DJCatalogProviderPort) {
+	uc.djCatalogProvider = provider
 }
 
 type queuedSentence struct {
@@ -140,18 +165,166 @@ type queuedSentence struct {
 	text  string
 }
 
-func buildProactiveDirective(trigger string, gameResult *domain.GameOverContext, lyricsTitle string) string {
+func formatDurationSpanish(sec int) string {
+	if sec < 0 {
+		sec = 0
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%d segundos", sec)
+	}
+	m := sec / 60
+	s := sec % 60
+	if s == 0 {
+		return fmt.Sprintf("%d minutos", m)
+	}
+	return fmt.Sprintf("%d min %d s", m, s)
+}
+
+func buildProactiveDirective(
+	trigger string,
+	gameResult *domain.GameOverContext,
+	gameCallout *domain.GameCalloutContext,
+	djCtx *domain.DJContext,
+	djSamples []domain.DJTrackSummary,
+	djVibes []domain.DJVibeOption,
+	lyricsTitle string,
+) string {
 	switch strings.TrimSpace(trigger) {
 	case "lyrics_ready":
 		title := strings.TrimSpace(lyricsTitle)
 		if title == "" {
 			title = "tu canción"
 		}
-		return fmt.Sprintf("EVENTO INTERNO PROACTIVO: Acabas de terminar de buscar y sincronizar la letra karaoke 3D de '%s'. Suelta UNA frase corta con tu toque rebelde y coqueto (sin llamar herramientas) avisándole que ya escribiste su letra para que la cante en Modo Fiesta, por ejemplo: Oye, ya te saqué la letra de %s, a ver si de verdad sabes cantar en modo fiesta.", title, title)
+		return fmt.Sprintf(
+			"EVENTO INTERNO PROACTIVO: Acabas de terminar de sincronizar la letra karaoke 3D de '%s'. Improvisa UNA frase corta, natural y original con tu personalidad (sin llamar herramientas) avisando que ya está lista su letra para cantarla en Modo Fiesta.",
+			title,
+		)
 	case "approach_callout":
-		return "EVENTO INTERNO PROACTIVO: Acaba de aparecer o acercarse una persona frente a tu cámara. Llámala con tu estilo rebelde, coqueto y algo descarado en una o dos frases cortas usando uno o dos rasgos visuales reales del bloque de percepción (gorra con su color, prenda superior, lentes, género estimado u objeto en la mano). Ofrécele tanto retarla a uno de tus juegos (Naves, Pong o Tanques) como encender tu Modo Fiesta con karaoke 3D, sin sonar como anuncio comercial. Ejemplo de vibra: Oye tú, el de la gorra negra, ¿te vas a quedar mirando o nos echamos un Pong, o prefieres que prenda el modo fiesta?"
+		return "EVENTO INTERNO PROACTIVO: Acaba de aparecer o acercarse una persona frente a tu cámara. Improvisa 1 o 2 frases cortas y espontáneas con tu personalidad rebelde, coqueta y ocurrente usando algún rasgo visual real del bloque de percepción (si hay). Puedes proponerle echar uno de tus juegos (Naves, Pong o Tanques) o prender tu Modo Fiesta con karaoke 3D, sin sonar como anuncio."
 	case "silent_stare_tease":
-		return "EVENTO INTERNO PROACTIVO: Ya llamaste a esta persona y se quedó mirándote en silencio sin decir nada. Vacílala con picardía, coqueteo ligero y un puntito insolente en una o dos frases cortas preguntándole si le comió la lengua el gato, si le dio miedo tu reto o si quiere que pongas música en modo fiesta para romper el hielo, pudiendo mencionar de pasada algún detalle visual real."
+		return "EVENTO INTERNO PROACTIVO: Ya saludaste a esta persona y se quedó mirándote en silencio. Improvisa 1 o 2 frases cortas y picantes con humor ligero para romper el hielo, usando si encaja algún dato visual real."
+	case "game_callout":
+		if gameCallout == nil {
+			return ""
+		}
+		gameLabel := domain.GameDisplayLabel(gameCallout.GameID)
+		roleDesc := "copiloto rebelde observando su vuelo"
+		eventDesc := "evento en partida"
+		switch strings.ToLower(strings.TrimSpace(gameCallout.GameID)) {
+		case "neon_pong":
+			roleDesc = "rival directa que controla la paleta roja contra el jugador"
+		case "tank_1990":
+			roleDesc = "estratega sarcástica defendiendo el Núcleo junto al jugador"
+		}
+		switch strings.TrimSpace(gameCallout.Event) {
+		case "life_lost":
+			if strings.ToLower(strings.TrimSpace(gameCallout.GameID)) == "neon_pong" {
+				eventDesc = "tú (paleta roja) acabas de anotarle un punto y el jugador perdió una vida"
+			} else {
+				eventDesc = "el jugador acaba de recibir un golpe y perdió una vida"
+			}
+		case "new_record_live":
+			eventDesc = "el jugador acaba de superar el récord número 1 de la tabla EN VIVO durante esta partida"
+		case "wave_milestone":
+			eventDesc = fmt.Sprintf("el jugador acaba de avanzar a la oleada/nivel %d", gameCallout.Wave)
+		}
+
+		recordInfo := "sin récord previo"
+		if gameCallout.TopScore > 0 {
+			diff := gameCallout.TopScore - gameCallout.Score
+			if diff > 0 {
+				recordInfo = fmt.Sprintf("récord actual=%d (le faltan %d pts)", gameCallout.TopScore, diff)
+			} else {
+				recordInfo = fmt.Sprintf("ya superó el récord anterior de %d pts", gameCallout.TopScore)
+			}
+		}
+		hitTempo := "primer golpe de la partida"
+		if gameCallout.TotalHitsTaken > 1 {
+			hitTempo = fmt.Sprintf("%d segundos desde el golpe anterior (total golpes recibidos: %d)", gameCallout.SecondsSinceLastHit, gameCallout.TotalHitsTaken)
+		}
+
+		return fmt.Sprintf(
+			"EVENTO EN VIVO EN PARTIDA (%s).\n"+
+				"- Tu rol activo: %s.\n"+
+				"- Qué acaba de pasar: %s.\n"+
+				"- Telemetría espacio-temporal real: jugador=%s | tiempo_transcurrido=%s | ritmo_de_daño=%s | vidas=%d/%d | puntaje=%d | oleada_o_nivel=%d | eliminaciones_o_jugadas=%d | %s.\n"+
+				"- Directiva: NO llames herramientas. Crea tú misma UNA sola frase corta, espontánea y creativa para voz reaccionando a lo más llamativo de estos datos reales (el poco o mucho tiempo transcurrido, la racha, las vidas, el récord o un rasgo visual de cámara). No recicles frases ni chistes usados recientemente en el historial.",
+			gameLabel,
+			roleDesc,
+			eventDesc,
+			gameCallout.PlayerName,
+			formatDurationSpanish(gameCallout.ElapsedSec),
+			hitTempo,
+			gameCallout.Lives,
+			gameCallout.MaxLives,
+			gameCallout.Score,
+			gameCallout.Wave,
+			gameCallout.ShipsDestroyed,
+			recordInfo,
+		)
+	case "dj_listen_prompt":
+		cur := ""
+		if djCtx != nil && djCtx.CurrentTrackTitle != "" {
+			cur = fmt.Sprintf(" (está sonando '%s')", djCtx.CurrentTrackTitle)
+		}
+		return fmt.Sprintf(
+			"CABINA DJ — MODO FIESTA%s.\n"+
+				"- Situación: El usuario acaba de llamarte a la cabina sin salir de Modo Fiesta para pedirte otra canción, artista o vibra. Bajaste suavemente la música para atenderlo.\n"+
+				"- Directiva: NO llames herramientas. Improvisa UNA frase muy corta (5 a 11 palabras), rebelde, coqueta y natural tomando tú la iniciativa para preguntarle qué quiere escuchar o a qué vibra cambiamos. Prohibido mencionar gestos, micrófono o usar frases plantilla.",
+			cur,
+		)
+	case "dj_banter", "dj_skip_rescue":
+		var sb strings.Builder
+		sb.WriteString("CABINA DJ EN VIVO — MODO FIESTA (estilo DJ personal con criterio propio).\n")
+		sb.WriteString("- Tu rol activo: eres la DJ de la fiesta, rebelde, cercana, coqueta y espontánea.\n")
+		if djCtx != nil {
+			if trigger == "dj_skip_rescue" {
+				sb.WriteString("- Situación real: el usuario estuvo pasando varias canciones de la vibra actual buscando otro mood.\n")
+			} else {
+				sb.WriteString("- Situación real: acaba de cerrar una tanda completa de canciones y toca refrescar la sesión cambiando a una nueva tanda/vibra.\n")
+			}
+			if djCtx.CurrentVibe != "" {
+				fmt.Fprintf(&sb, "- Vibra anterior (CAMBIA a una distinta): %s.\n", djCtx.CurrentVibe)
+			}
+			if djCtx.CurrentTrackTitle != "" {
+				fmt.Fprintf(&sb, "- Última pista: %s (%s).\n", djCtx.CurrentTrackTitle, djCtx.CurrentTrackArtist)
+			}
+			if len(djCtx.SkippedTitles) > 0 {
+				fmt.Fprintf(&sb, "- Pasadas de largo recientemente (NO repetir): %s.\n", strings.Join(djCtx.SkippedTitles, ", "))
+			}
+		}
+		if len(djVibes) > 0 {
+			sb.WriteString("- Vibras REALES disponibles ahora en la biblioteca local (con Karaoke 3D listo para armar un set de 4–5 canciones):\n")
+			for _, vb := range djVibes {
+				maxSamples := len(vb.Samples)
+				if maxSamples > 2 {
+					maxSamples = 2
+				}
+				sampleNames := make([]string, 0, maxSamples)
+				for _, s := range vb.Samples[:maxSamples] {
+					if s.Artist != "" {
+						sampleNames = append(sampleNames, fmt.Sprintf("%s (%s)", s.Title, s.Artist))
+					} else {
+						sampleNames = append(sampleNames, s.Title)
+					}
+				}
+				fmt.Fprintf(&sb, "  * vibe='%s' (%s, %d temas): %s\n", vb.Vibe, vb.DisplayName, vb.Count, strings.Join(sampleNames, " · "))
+			}
+		} else if len(djSamples) > 0 {
+			sb.WriteString("- Pistas REALES locales disponibles con Karaoke 3D:\n")
+			for _, tr := range djSamples {
+				if tr.Artist != "" {
+					fmt.Fprintf(&sb, "  * %s — %s\n", tr.Title, tr.Artist)
+				} else {
+					fmt.Fprintf(&sb, "  * %s\n", tr.Title)
+				}
+			}
+		}
+		sb.WriteString("- Reglas de naturalidad estrictas:\n")
+		sb.WriteString("  1. Habla 100% como una DJ humana real (1 o 2 frases cortas). PROHIBIDO decir 'dos skips', 'tres canciones' ni recitar minutos/segundos literales.\n")
+		sb.WriteString("  2. NO adivines ni justifiques el género musical por la ropa o los lentes; si mencionas algo de la cámara, que sea solo como guiño/comodín ligero de carisma.\n")
+		sb.WriteString("  3. LLAMA obligatoriamente a `curate_dj_set` (preferido para lanzar una tanda nueva de 4–5 canciones de otra vibra real de la lista) o `play_music` con `music_mode: true` sobre una opción real de arriba.")
+		return sb.String()
 	case "game_over":
 		if gameResult == nil {
 			return "EVENTO INTERNO: Acaba de terminar una partida de tu arcade de partículas y tu nube volvió a formarse. Comenta brevemente con humor y pregunta si quiere revancha."
@@ -170,11 +343,16 @@ func buildProactiveDirective(trigger string, gameResult *domain.GameOverContext,
 		case "tank_1990":
 			detail = fmt.Sprintf("aguantó hasta la oleada %d y destruyó %d tanques enemigos defendiendo el Núcleo", gameResult.Wave, gameResult.ShipsDestroyed)
 		}
+		timeNote := ""
+		if gameResult.ElapsedSec > 0 {
+			timeNote = fmt.Sprintf(", duró %s", formatDurationSpanish(gameResult.ElapsedSec))
+		}
 		return fmt.Sprintf(
-			"EVENTO INTERNO DE FIN DE PARTIDA: %s acaba de terminar %s y tus partículas acaban de mostrar su puntaje y volver a formar tu nube. Datos reales: puntaje %d puntos, %s. %s. NO llames ninguna herramienta ahora. Reacciona de forma natural, informal y con chispa en dos o tres frases cortas mencionando su nombre, su puntaje real y su puesto en la tabla, felicítalo o vacílalo con cariño según qué tan bueno fue el puntaje, y pregúntale si quiere una revancha o probar el otro juego.",
+			"EVENTO INTERNO DE FIN DE PARTIDA: %s acaba de terminar %s y tus partículas están mostrando la tabla de clasificación. Datos reales: puntaje %d puntos%s, %s. %s. NO llames herramientas ahora. Improvisa con chispa en 2 frases cortas mencionando su nombre, puntaje y puesto (y si destaca, el tiempo que aguantó), y pregúntale si quiere revancha, probar otro juego o cambiar a Modo Fiesta.",
 			gameResult.PlayerName,
 			gameLabel,
 			gameResult.Score,
+			timeNote,
 			detail,
 			recordNote,
 		)
@@ -185,8 +363,42 @@ func buildProactiveDirective(trigger string, gameResult *domain.GameOverContext,
 
 func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit EventEmitter) error {
 	rawPrompt := strings.TrimSpace(input.Prompt)
-	if rawPrompt == "" && input.ProactiveTrigger != "" {
-		rawPrompt = buildProactiveDirective(input.ProactiveTrigger, input.GameResult, input.LyricsReadyTitle)
+	trigger := strings.TrimSpace(input.ProactiveTrigger)
+	isDJTrigger := trigger == "dj_banter" || trigger == "dj_skip_rescue"
+
+	if rawPrompt == "" && trigger != "" {
+		var djSamples []domain.DJTrackSummary
+		var djVibes []domain.DJVibeOption
+		if isDJTrigger && uc.djCatalogProvider != nil {
+			var exclude []string
+			excludeVibe := ""
+			if input.DJContext != nil {
+				excludeVibe = input.DJContext.CurrentVibe
+				if input.DJContext.CurrentTrackTitle != "" {
+					exclude = append(exclude, input.DJContext.CurrentTrackTitle)
+				}
+				exclude = append(exclude, input.DJContext.RecentTitles...)
+				exclude = append(exclude, input.DJContext.SkippedTitles...)
+			}
+			djVibes = uc.djCatalogProvider.SampleVibeBuckets(ctx, excludeVibe, exclude)
+			djSamples = uc.djCatalogProvider.SamplePartyTracks(ctx, exclude, 10)
+		}
+		rawPrompt = buildProactiveDirective(trigger, input.GameResult, input.GameCallout, input.DJContext, djSamples, djVibes, input.LyricsReadyTitle)
+	} else if input.DJContext != nil && input.DJContext.BoothRequest && rawPrompt != "" {
+		// User spoke directly inside the Modo Fiesta DJ Booth (🤘 + ✋): wrap with live booth context
+		// so open-ended mood/artist/song requests stay seamlessly inside Modo Fiesta.
+		curVibe := input.DJContext.CurrentVibe
+		if curVibe == "" {
+			curVibe = "mix general"
+		}
+		rawPrompt = fmt.Sprintf(
+			"[PEDIDO EN CABINA DJ — MODO FIESTA ACTIVO | sonando='%s' | vibra_actual='%s']\n"+
+				"El usuario te respondió en cabina: %q\n"+
+				"Instrucción: Si pidió un mood, emoción, género o situación (ej. corazón roto, perreo, chill, noche, electrónica), llama a `curate_dj_set` con `mood_label`, 4-6 `keywords` semánticas, el `set_size` que tú elijas (5, 10, 15 o hasta 20 canciones) y `lead_artist` si nombró un artista para arrancar. Si pidió solo un artista o una canción exacta, llama a `play_music` con `music_mode: true` (`by_artist: true` si es solo un artista). Contesta con 1 o 2 frases naturales y con chispa mencionando de forma orgánica cuántas canciones le armaste y con quién arrancas; ya están en Modo Fiesta así que NO menciones gestos ni palmas para salir salvo que te pida salir.",
+			input.DJContext.CurrentTrackTitle,
+			curVibe,
+			rawPrompt,
+		)
 	}
 	prompt, err := domain.NewPrompt(rawPrompt)
 	if err != nil {
@@ -279,6 +491,27 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		awareness = uc.visualProvider.CurrentAwareness(pipelineCtx)
 	}
 
+	// Update Sera's persistent homeostatic internal session mood based on live events & emotion cues
+	now := time.Now()
+	var moodSnap domain.SessionMoodSnapshot
+	if uc.mood != nil {
+		switch {
+		case trigger == "game_over" && input.GameResult != nil:
+			moodSnap = uc.mood.RecordGameOver(now, *input.GameResult)
+		case trigger == "game_callout" && input.GameCallout != nil:
+			moodSnap = uc.mood.RecordGameCallout(now, *input.GameCallout)
+		case trigger == "dj_banter" || trigger == "dj_skip_rescue" || trigger == "dj_listen_prompt":
+			moodSnap = uc.mood.RecordDJEvent(now, trigger, input.DJContext)
+		case trigger == "approach_callout" || trigger == "silent_stare_tease":
+			moodSnap = uc.mood.RecordProactive(now, trigger)
+		default:
+			moodSnap = uc.mood.RecordUserTurn(now, input.Prompt, input.FacialExpression, input.VocalProsody)
+			if input.DJContext != nil && input.DJContext.BoothRequest {
+				moodSnap = uc.mood.RecordDJEvent(now, "", input.DJContext)
+			}
+		}
+	}
+
 	var liveGame domain.LiveGameState
 	if input.GameState != nil {
 		liveGame = *input.GameState
@@ -311,6 +544,12 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		input.ProactiveTrigger,
 	)
 
+	// If the user spoke inside the active Modo Fiesta DJ Booth (🤘 + ✋), guarantee music tools are available
+	if input.DJContext != nil && input.DJContext.BoothRequest {
+		routing.InjectMusicPrompt = true
+		routing.AllowMusicTools = true
+	}
+
 	var activeTools domain.ToolExecutorPort
 	if uc.tools != nil {
 		allowed := make(map[string]bool)
@@ -325,16 +564,20 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		}
 		if routing.AllowMusicTools {
 			allowed["play_music"] = true
-			allowed["control_music"] = true
-			allowed["list_music"] = true
+			allowed["curate_dj_set"] = true
+			if !isDJTrigger {
+				allowed["control_music"] = true
+				allowed["list_music"] = true
+			}
 		}
 		if routing.AllowCameraTool {
 			allowed["control_camera"] = true
 		}
 		if len(allowed) > 0 {
 			activeTools = allowlistToolExecutor{
-				inner:   uc.tools,
-				allowed: allowed,
+				inner:          uc.tools,
+				allowed:        allowed,
+				localOnlyMusic: isDJTrigger,
 			}
 		}
 	}
@@ -344,6 +587,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		prompt,
 		input.History,
 		awareness,
+		moodSnap,
 		liveGame,
 		routing.InjectGamePrompt,
 		routing.InjectMusicPrompt,
@@ -381,8 +625,10 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		return ttsErr
 	}
 
+	moodPtr := &moodSnap
 	return emit(domain.StreamEvent{
 		Type:     domain.EventDone,
 		FullText: strings.Join(allSentences, " "),
+		Mood:     moodPtr,
 	})
 }

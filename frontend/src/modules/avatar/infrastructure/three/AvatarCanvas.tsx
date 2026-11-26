@@ -21,32 +21,79 @@ type CameraControlsHandle = ComponentRef<typeof CameraControls>
 function HandGestureCameraRig({
   controlsRef,
   gameActive,
+  karaokeActive,
 }: {
   controlsRef: React.RefObject<CameraControlsHandle | null>
   gameActive: boolean
+  karaokeActive: boolean
 }) {
+  const userInteractedUntilRef = useRef(0)
+  const prevSwayRef = useRef({ az: 0, pol: 0, dolly: 0 })
+
   useEffect(() => {
     const controls = controlsRef.current
     if (!controls) return
+    prevSwayRef.current = { az: 0, pol: 0, dolly: 0 }
     if (gameActive) {
       const [gx, gy, gz] = CAMERA_LIMITS.gamePosition
       void controls.setLookAt(gx, gy, gz, 0, 0, 0, true)
+    } else if (karaokeActive) {
+      // Initial wide stage distance; user can freely orbit 360° and keep their chosen angle!
+      void controls.setLookAt(0.25, 0.12, 6.85, 0, 0, 0, true)
     } else {
       const [ix, iy, iz] = CAMERA_LIMITS.initialPosition
       void controls.setLookAt(ix, iy, iz, 0, 0, 0, true)
     }
-  }, [controlsRef, gameActive])
+  }, [controlsRef, gameActive, karaokeActive])
 
-  useFrame(() => {
+  useEffect(() => {
+    const controls = controlsRef.current
+    if (!controls) return
+    const onControlStart = () => {
+      userInteractedUntilRef.current = performance.now() + 3000
+    }
+    controls.addEventListener('controlstart', onControlStart)
+    return () => {
+      controls.removeEventListener('controlstart', onControlStart)
+    }
+  }, [controlsRef])
+
+  useFrame((state) => {
     const controls = controlsRef.current
     if (!controls || gameActive) return
 
     const { azimuth, polar, dolly } = consumeGestureCameraDelta()
     if (azimuth !== 0 || polar !== 0) {
+      userInteractedUntilRef.current = performance.now() + 3000
       void controls.rotate(azimuth, polar, true)
     }
     if (dolly !== 0) {
+      userInteractedUntilRef.current = performance.now() + 3000
       void controls.dolly(dolly, true)
+    }
+
+    // Noticeable yet silky passive 3D figure-8 camera drift in Modo Fiesta so extruded lyrics,
+    // depth parallax, and dissolving verse echoes read clearly as 3D without touching pinch/mouse.
+    // Still preserves 100% manual pinch & mouse orbit around whatever 360° angle you choose!
+    if (karaokeActive) {
+      const t = state.clock.elapsedTime
+      const nextAz = Math.sin(t * 0.52) * 0.34 + Math.sin(t * 0.21) * 0.08
+      const nextPol = Math.sin(t * 0.37 + 0.9) * 0.12
+      const nextDolly = Math.sin(t * 0.31 + 0.4) * 0.28
+      if (performance.now() <= userInteractedUntilRef.current) {
+        prevSwayRef.current = { az: nextAz, pol: nextPol, dolly: nextDolly }
+        return
+      }
+      const dAz = nextAz - prevSwayRef.current.az
+      const dPol = nextPol - prevSwayRef.current.pol
+      const dDolly = nextDolly - prevSwayRef.current.dolly
+      prevSwayRef.current = { az: nextAz, pol: nextPol, dolly: nextDolly }
+      if (Math.abs(dAz) > 1e-5 || Math.abs(dPol) > 1e-5) {
+        void controls.rotate(dAz, dPol, false)
+      }
+      if (Math.abs(dDolly) > 1e-5) {
+        void controls.dolly(dDolly, false)
+      }
     }
   })
 
@@ -63,7 +110,7 @@ export function AvatarCanvas({ onReady }: AvatarCanvasProps) {
   const musicMode = useMusicStore((state) => state.mode)
   const hasLoadedLyrics = useMusicStore((state) => state.hasLoadedLyrics)
   const gameActive = gamePhase !== 'idle'
-  const lockCenterCamera = gameActive || (musicMode === 'music_mode' && hasLoadedLyrics)
+  const karaokeActive = !gameActive && musicMode === 'music_mode' && hasLoadedLyrics
   const effectiveBloom = musicMode === 'music_mode' ? Math.min(1.15, bloomIntensity + 0.2) : bloomIntensity
   const controlsRef = useRef<CameraControlsHandle | null>(null)
 
@@ -77,11 +124,15 @@ export function AvatarCanvas({ onReady }: AvatarCanvasProps) {
       >
         <color attach="background" args={['#000000']} />
         <SynapticSwarmPoints />
-        <HandGestureCameraRig controlsRef={controlsRef} gameActive={lockCenterCamera} />
+        <HandGestureCameraRig
+          controlsRef={controlsRef}
+          gameActive={gameActive}
+          karaokeActive={karaokeActive}
+        />
         <CameraControls
           ref={controlsRef}
           makeDefault
-          enabled={!lockCenterCamera}
+          enabled={!gameActive}
           minDistance={CAMERA_LIMITS.minDistance}
           maxDistance={CAMERA_LIMITS.maxDistance}
           smoothTime={0.45}

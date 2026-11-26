@@ -34,6 +34,7 @@ type Track struct {
 	FileName    string    `json:"fileName"`
 	Source      string    `json:"source,omitempty"` // "local" | "spotify_local"
 	HasLyrics   bool      `json:"hasLyrics,omitempty"`
+	LyricSnippet string   `json:"-"` // Optional short excerpt from synced lyrics used for semantic vibe indexing/reranking
 	SourceURL   string    `json:"sourceUrl,omitempty"`
 	Query       string    `json:"query,omitempty"`
 	IsBase      bool      `json:"isBase"`

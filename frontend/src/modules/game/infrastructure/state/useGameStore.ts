@@ -37,19 +37,53 @@ export type GameOverReporter = (result: {
   isNewHighScore: boolean
   topScore: number
   topPlayerName: string
+  elapsedSec?: number
+}) => Promise<void>
+
+export type GameCalloutReporter = (callout: {
+  event: 'life_lost' | 'new_record_live' | 'wave_milestone'
+  gameId: SwarmGameId
+  playerName: string
+  score: number
+  wave: number
+  lives: number
+  maxLives: number
+  shipsDestroyed: number
+  topScore: number
+  elapsedSec: number
+  secondsSinceLastHit: number
+  totalHitsTaken: number
 }) => Promise<void>
 
 let gameOverReporter: GameOverReporter | null = null
+let gameCalloutReporter: GameCalloutReporter | null = null
 let ensureCameraActiveHandler: (() => Promise<void>) | null = null
+let difficultyBoostProvider: (() => number) | null = null
 let pendingRecordedResult: RecordScoreResponse | null = null
 let pendingRecordPromise: Promise<RecordScoreResponse | null> | null = null
+
+// Per-match spatiotemporal telemetry for Sera's live commentary
+let matchStartedAt = 0
+let lastHitAt = 0
+let totalHitsTaken = 0
+let trackedLives = -1
+let trackedWave = -1
+let recordBrokenNotified = false
 
 export function registerGameOverReporter(reporter: GameOverReporter): void {
   gameOverReporter = reporter
 }
 
+export function registerGameCalloutReporter(reporter: GameCalloutReporter): void {
+  gameCalloutReporter = reporter
+}
+
 export function registerEnsureCameraActive(handler: () => Promise<void>): void {
   ensureCameraActiveHandler = handler
+}
+
+export function registerDifficultyBoostProvider(provider: () => number): void {
+  difficultyBoostProvider = provider
 }
 
 interface GameStoreState {
@@ -122,6 +156,9 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           boardEntries.map((e) => ({ playerName: e.playerName, score: e.score, wave: e.wave })),
         )
 
+        const elapsedSec =
+          matchStartedAt > 0 ? Math.max(1, Math.round((Date.now() - matchStartedAt) / 1000)) : undefined
+
         const topEntry = recorded?.topEntries[0]
         await reporter({
           gameId: summary.gameId,
@@ -134,6 +171,7 @@ export const useGameStore = create<GameStoreState>((set, get) => {
           isNewHighScore: recorded?.isNewHighScore ?? summary.isNewHighScore,
           topScore: topEntry?.score ?? summary.score,
           topPlayerName: topEntry?.playerName ?? summary.playerName,
+          elapsedSec,
         })
       }
 
@@ -160,11 +198,20 @@ export const useGameStore = create<GameStoreState>((set, get) => {
       const currentTop = topScoreHint ?? (board.length > 0 ? board[0].score : 0)
 
       setGameInputLocked(true)
-      engine.start(playerName, currentTop, getSwarmSeedPositions())
+      const difficultyBoost = difficultyBoostProvider ? difficultyBoostProvider() : 0
+      engine.start(playerName, currentTop, getSwarmSeedPositions(), difficultyBoost)
       swarmGameSfx.playGameStart()
 
+      const initialHud = engine.getHudSnapshot()
+      matchStartedAt = Date.now()
+      lastHitAt = matchStartedAt
+      totalHitsTaken = 0
+      trackedLives = initialHud.lives
+      trackedWave = initialHud.wave
+      recordBrokenNotified = false
+
       set({
-        hud: engine.getHudSnapshot(),
+        hud: initialHud,
         lastPlayerName: playerName.trim(),
         activeLeaderboardTab: gameId,
         isLeaderboardOpen: false,
@@ -199,6 +246,77 @@ export const useGameStore = create<GameStoreState>((set, get) => {
         prev.reloading !== next.reloading
       ) {
         set({ hud: next })
+      }
+
+      // Detect key spatiotemporal match moments for Sera's spontaneous voice reactions
+      if (next.phase === 'playing' && gameCalloutReporter && matchStartedAt > 0) {
+        const now = Date.now()
+        const elapsedSec = Math.max(1, Math.round((now - matchStartedAt) / 1000))
+
+        if (trackedLives >= 0 && next.lives < trackedLives && next.lives > 0) {
+          const secSinceLastHit = Math.max(0, Math.round((now - lastHitAt) / 1000))
+          lastHitAt = now
+          totalHitsTaken++
+          trackedLives = next.lives
+          void gameCalloutReporter({
+            event: 'life_lost',
+            gameId: next.gameId,
+            playerName: next.playerName,
+            score: next.score,
+            wave: next.wave,
+            lives: next.lives,
+            maxLives: next.maxLives,
+            shipsDestroyed: next.shipsDestroyed,
+            topScore: next.topScore,
+            elapsedSec,
+            secondsSinceLastHit: secSinceLastHit,
+            totalHitsTaken,
+          })
+          return
+        }
+        trackedLives = next.lives
+
+        if (!recordBrokenNotified && next.topScore > 0 && next.score > next.topScore) {
+          recordBrokenNotified = true
+          void gameCalloutReporter({
+            event: 'new_record_live',
+            gameId: next.gameId,
+            playerName: next.playerName,
+            score: next.score,
+            wave: next.wave,
+            lives: next.lives,
+            maxLives: next.maxLives,
+            shipsDestroyed: next.shipsDestroyed,
+            topScore: next.topScore,
+            elapsedSec,
+            secondsSinceLastHit: Math.max(0, Math.round((now - lastHitAt) / 1000)),
+            totalHitsTaken,
+          })
+          return
+        }
+
+        if (trackedWave >= 0 && next.wave > trackedWave) {
+          const reachedWave = next.wave
+          trackedWave = reachedWave
+          if (reachedWave === 3 || reachedWave === 5 || reachedWave === 8 || reachedWave === 12) {
+            void gameCalloutReporter({
+              event: 'wave_milestone',
+              gameId: next.gameId,
+              playerName: next.playerName,
+              score: next.score,
+              wave: next.wave,
+              lives: next.lives,
+              maxLives: next.maxLives,
+              shipsDestroyed: next.shipsDestroyed,
+              topScore: next.topScore,
+              elapsedSec,
+              secondsSinceLastHit: Math.max(0, Math.round((now - lastHitAt) / 1000)),
+              totalHitsTaken,
+            })
+          }
+        } else {
+          trackedWave = next.wave
+        }
       }
     },
 

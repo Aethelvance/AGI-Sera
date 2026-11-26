@@ -126,9 +126,30 @@ video {
   }
 }
 
-progress.sera-loading-ring:indeterminate::-webkit-progress-bar,
-progress.sera-loading-ring:indeterminate::-webkit-progress-value,
+/* Keep each vendor pseudo-element in its own rule: combining unknown vendor
+   pseudo-elements in one selector list causes browsers to drop the entire rule
+   and paint the native gray <progress> bar box inside the ring. */
+progress.sera-loading-ring:indeterminate::-webkit-progress-inner-element {
+  display: none;
+  background: none;
+}
+
+progress.sera-loading-ring:indeterminate::-webkit-progress-bar {
+  display: none;
+  background: none;
+}
+
+progress.sera-loading-ring:indeterminate::-webkit-progress-value {
+  display: none;
+  background: none;
+}
+
 progress.sera-loading-ring:indeterminate::-moz-progress-bar {
+  display: none;
+  background: none;
+}
+
+progress.sera-loading-ring:indeterminate::slider-fill {
   display: none;
   background: none;
 }
@@ -167,7 +188,7 @@ progress.sera-loading-ring:indeterminate {
     mask-image: radial-gradient(
       farthest-side,
       transparent var(--clip-boundary),
-      black var(--clip-boundary)
+      black calc(var(--clip-boundary) + 0.5px)
     );
     border: 0;
   }

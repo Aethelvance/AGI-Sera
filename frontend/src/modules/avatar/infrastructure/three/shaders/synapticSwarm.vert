@@ -216,8 +216,29 @@ void main() {
     microDrift +
     sparkPop;
 
-  float smoothGame = smoothstep(0.0, 1.0, clamp(uGameBlend, 0.0, 1.0));
-  vec3 pos = mix(cloudPos, aGamePos, smoothGame);
+  // Per-particle cloud reservation: aGameMeta.y < -0.05 keeps a particle inside Sera's living 3D synaptic cloud
+  // while other particles sculpt 3D Karaoke lyrics. Expands into a deep rimless nebula (no stacked shell!)
+  // and softly quiets particles inside the camera-to-text reading corridor so lyrics stay razor clean.
+  float globalGame = smoothstep(0.0, 1.0, clamp(uGameBlend, 0.0, 1.0));
+  float isCloudReserved = step(aGameMeta.y, -0.05);
+  float smoothGame = globalGame * (1.0 - isCloudReserved);
+
+  float lyricClearMask = isCloudReserved * globalGame;
+  vec3 expandedCloudPos = cloudPos * mix(1.0, 1.62, lyricClearMask);
+
+  vec3 camDir = normalize(cameraPosition + vec3(0.0001));
+  float alongCam = dot(expandedCloudPos, camDir);
+  vec3 perpToSight = expandedCloudPos - camDir * alongCam;
+  float sightDist = length(perpToSight);
+  float inFrontMask = smoothstep(-0.7, 0.85, alongCam);
+  float sightCorridor = (1.0 - smoothstep(1.35, 3.35, sightDist)) * mix(0.68, 0.96, inFrontMask);
+  float centerCoreQuiet = 1.0 - smoothstep(1.5, 3.2, length(expandedCloudPos));
+  float quietFactor = clamp(max(sightCorridor, centerCoreQuiet * 0.85), 0.0, 0.96) * lyricClearMask;
+
+  float cloudCenterDim = mix(1.0, 0.62, lyricClearMask) * (1.0 - quietFactor);
+  float cloudSizeScale = mix(1.0, 0.84, lyricClearMask) * (1.0 - quietFactor * 0.45);
+
+  vec3 pos = mix(expandedCloudPos, aGamePos, smoothGame);
 
   // Traveling synaptic light wave + river current shimmer + pure-white neural node flashes
   float idleWave = sin(dot(cloudPos, vec3(0.75, 0.55, 0.45)) * 1.6 - uTime * uPulseSpeed);
@@ -267,13 +288,13 @@ void main() {
   float cameraDist = length(cameraPosition);
   float relativeDepth = (depth - (cameraDist - 2.2)) / 4.4;
   float farFade = clamp(1.12 - relativeDepth * 0.62, 0.32, 1.0);
-  vDepthAlpha = mix(nearFade * farFade, 1.0, smoothGame);
+  vDepthAlpha = mix(nearFade * farFade * cloudCenterDim, 1.0, smoothGame);
 
   float vocalSizeBoost =
     1.0 + uVoiceLevel * 0.22 + uVoiceHigh * 0.14 * aSeed.z + innerSparkMask * uColorEnergy * 0.18;
   float nodeSizeBoost = 1.0 + nodeFlash * 0.42;
   float cloudPointSize =
-    uBaseSize * aScale * vocalSizeBoost * nodeSizeBoost * uPixelRatio * (1.0 / max(1.6, depth));
+    uBaseSize * aScale * vocalSizeBoost * nodeSizeBoost * cloudSizeScale * uPixelRatio * (1.0 / max(1.6, depth));
   float gamePointSize =
     uBaseSize * 1.18 * max(0.01, aGameMeta.x) * uPixelRatio * (1.0 / max(1.8, depth));
   float pointSize = mix(cloudPointSize, gamePointSize, smoothGame);

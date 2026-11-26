@@ -1,11 +1,14 @@
-import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision'
+import { FaceLandmarker, FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision'
+import { FacialEmotionStabilizer } from '../../domain/FacialEmotionStabilizer'
 import { HandGestureController } from '../../domain/HandGesture'
 import type { ActiveGestureMode, HandLandmarkPoint } from '../../domain/HandGesture'
 import {
   isGameInputLocked,
   isPartyZoomLocked,
+  publishDjBoothCallState,
   publishDjGestureState,
   publishDualPinchState,
+  publishFacialExpressionState,
   publishPrimaryHandState,
   publishTankControlState,
   publishTwoPalmsUpState,
@@ -18,16 +21,22 @@ import {
 const WASM_CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3/wasm'
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'
+const FACE_MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'
+const FACE_SAMPLE_INTERVAL_MS = 125
 
 /**
- * Runs MediaPipe HandLandmarker locally inside the browser at 30-60 FPS over the
- * active <video> element for zero-latency 3D cloud orbiting (Pinch) and zooming (V / 2-hand Pinch).
+ * Runs MediaPipe HandLandmarker (30-60 FPS) and FaceLandmarker Blendshapes (~8 Hz)
+ * locally inside the browser for zero-latency 3D gestures and jitter-free facial emotion cues.
  */
 export class BrowserHandGestureTracker {
   private landmarker: HandLandmarker | null = null
+  private faceLandmarker: FaceLandmarker | null = null
   private readonly controller = new HandGestureController()
+  private readonly emotionStabilizer = new FacialEmotionStabilizer()
   private rafId: number | null = null
   private lastVideoTime = -1
+  private lastFaceSampleMs = 0
   private lastMode: ActiveGestureMode = 'none'
   private disposed = false
 
@@ -60,6 +69,41 @@ export class BrowserHandGestureTracker {
         minTrackingConfidence: 0.5,
       })
     }
+
+    // Lazily mount FaceLandmarker (52 blendshapes) for stabilized facial emotion without blocking hand gestures
+    if (!this.disposed && !this.faceLandmarker) {
+      try {
+        this.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: FACE_MODEL_URL,
+            delegate: 'GPU',
+          },
+          runningMode: 'VIDEO',
+          numFaces: 1,
+          outputFaceBlendshapes: true,
+          minFaceDetectionConfidence: 0.55,
+          minFacePresenceConfidence: 0.55,
+          minTrackingConfidence: 0.55,
+        })
+      } catch {
+        try {
+          this.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: FACE_MODEL_URL,
+              delegate: 'CPU',
+            },
+            runningMode: 'VIDEO',
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+            minFaceDetectionConfidence: 0.55,
+            minFacePresenceConfidence: 0.55,
+            minTrackingConfidence: 0.55,
+          })
+        } catch {
+          this.faceLandmarker = null
+        }
+      }
+    }
   }
 
   start(
@@ -68,8 +112,10 @@ export class BrowserHandGestureTracker {
   ): void {
     this.stop()
     this.controller.reset()
+    this.emotionStabilizer.reset()
     resetGestureCameraDelta()
     this.lastVideoTime = -1
+    this.lastFaceSampleMs = 0
     this.lastMode = 'none'
 
     const tick = () => {
@@ -83,7 +129,28 @@ export class BrowserHandGestureTracker {
         video.currentTime !== this.lastVideoTime
       ) {
         this.lastVideoTime = video.currentTime
-        const result = this.landmarker.detectForVideo(video, performance.now())
+        const nowMs = performance.now()
+        const result = this.landmarker.detectForVideo(video, nowMs)
+
+        // Gentle ~8 Hz facial blendshape stabilization (zero FPS impact on 60 FPS particles)
+        if (this.faceLandmarker && nowMs - this.lastFaceSampleMs >= FACE_SAMPLE_INTERVAL_MS) {
+          const dtFaceSec =
+            this.lastFaceSampleMs > 0 ? (nowMs - this.lastFaceSampleMs) / 1000 : FACE_SAMPLE_INTERVAL_MS / 1000
+          this.lastFaceSampleMs = nowMs
+          try {
+            const faceRes = this.faceLandmarker.detectForVideo(video, nowMs)
+            const categories = faceRes.faceBlendshapes?.[0]?.categories
+            if (categories && categories.length > 0) {
+              const map: Record<string, number> = {}
+              for (const cat of categories) {
+                map[cat.categoryName] = cat.score
+              }
+              publishFacialExpressionState(this.emotionStabilizer.update(map, dtFaceSec))
+            }
+          } catch {
+            // Non-fatal face inference glitch: keep hand tracking running smoothly
+          }
+        }
 
         const hands: HandLandmarkPoint[][] = (result.landmarks ?? []).map((hand) =>
           hand.map((lm) => ({
@@ -100,6 +167,7 @@ export class BrowserHandGestureTracker {
         publishTankControlState(cmd.tankControl)
         publishTwoPalmsUpState(cmd.twoPalmsUp)
         publishDjGestureState(cmd.djGesture)
+        publishDjBoothCallState(cmd.djBoothCall)
 
         if (!isGameInputLocked()) {
           if (cmd.djVolumeDelta !== 0) {
@@ -128,6 +196,7 @@ export class BrowserHandGestureTracker {
       this.rafId = null
     }
     this.controller.reset()
+    this.emotionStabilizer.reset()
     resetGestureCameraDelta()
     resetDualPinchState()
     this.lastMode = 'none'
@@ -138,5 +207,7 @@ export class BrowserHandGestureTracker {
     this.stop()
     this.landmarker?.close()
     this.landmarker = null
+    this.faceLandmarker?.close()
+    this.faceLandmarker = null
   }
 }

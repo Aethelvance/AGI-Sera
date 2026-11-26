@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	musicapp "agi-sera/backend/internal/music/application"
 	musiclyrics "agi-sera/backend/internal/music/infrastructure/lyrics"
 	musicstorage "agi-sera/backend/internal/music/infrastructure/storage"
+	musicvibes "agi-sera/backend/internal/music/infrastructure/vibes"
 	"agi-sera/backend/internal/music/infrastructure/ytdlp"
 	perceptionapp "agi-sera/backend/internal/perception/application"
 	visionworker "agi-sera/backend/internal/perception/infrastructure/worker"
@@ -103,6 +105,51 @@ func (b leaderboardToConversationBridge) TopStandings(ctx context.Context, gameI
 	return out
 }
 
+// djCatalogToConversationBridge provides diverse local karaoke tracks to Sera's DJ role
+// without coupling conversation/ to music/.
+type djCatalogToConversationBridge struct {
+	music *musicapp.ManageMusicUseCase
+}
+
+func (b djCatalogToConversationBridge) SamplePartyTracks(ctx context.Context, excludeTitles []string, limit int) []domain.DJTrackSummary {
+	if b.music == nil {
+		return nil
+	}
+	tracks := b.music.SamplePartyTracks(ctx, excludeTitles, limit)
+	out := make([]domain.DJTrackSummary, 0, len(tracks))
+	for _, tr := range tracks {
+		out = append(out, domain.DJTrackSummary{
+			Title:  tr.Title,
+			Artist: tr.Artist,
+		})
+	}
+	return out
+}
+
+func (b djCatalogToConversationBridge) SampleVibeBuckets(ctx context.Context, excludeVibe string, excludeTitles []string) []domain.DJVibeOption {
+	if b.music == nil {
+		return nil
+	}
+	buckets := b.music.SampleDJVibes(ctx, excludeVibe, excludeTitles)
+	out := make([]domain.DJVibeOption, 0, len(buckets))
+	for _, bk := range buckets {
+		samples := make([]domain.DJTrackSummary, 0, len(bk.Samples))
+		for _, tr := range bk.Samples {
+			samples = append(samples, domain.DJTrackSummary{
+				Title:  tr.Title,
+				Artist: tr.Artist,
+			})
+		}
+		out = append(out, domain.DJVibeOption{
+			Vibe:        bk.Vibe,
+			DisplayName: bk.DisplayName,
+			Count:       bk.Count,
+			Samples:     samples,
+		})
+	}
+	return out
+}
+
 func main() {
 	cfg, err := config.Load(".env")
 	if err != nil {
@@ -127,17 +174,41 @@ func main() {
 	}
 	leaderboardUseCase := lbapp.NewManageLeaderboardUseCase(leaderboardRepo)
 
-	musicRepo, err := musicstorage.NewJSONLibraryRepository("data/music")
+	seraDownloadsDir := strings.TrimSpace(os.Getenv("SERA_DOWNLOADS_DIR"))
+	if seraDownloadsDir == "" {
+		seraDownloadsDir = "data/music/sera_downloads"
+	}
+	musicRepo, err := musicstorage.NewJSONLibraryRepository(seraDownloadsDir)
 	if err != nil {
 		log.Fatalf("[agi-sera-backend] music storage error: %v", err)
 	}
-	spotifyCatalogDir := os.Getenv("SPOTIFY_ULTIMATE_STORAGE_DIR")
-	if spotifyCatalogDir == "" {
-		spotifyCatalogDir = "/home/aethelvance/Projects/Spicetify/CustomApps/SpotifyUltimate/storage"
+	externalCatalogDir := strings.TrimSpace(os.Getenv("EXTERNAL_MUSIC_CATALOG_DIR"))
+	if externalCatalogDir == "" {
+		externalCatalogDir = strings.TrimSpace(os.Getenv("SPOTIFY_ULTIMATE_STORAGE_DIR"))
 	}
-	spotifyCatalog := musicstorage.NewSpotifyUltimateCatalog(spotifyCatalogDir)
+	if externalCatalogDir == "" {
+		externalCatalogDir = "data/music/spotify_catalog"
+	}
+	spotifyCatalog := musicstorage.NewSpotifyUltimateCatalog(externalCatalogDir)
 	lyricsProvider := musiclyrics.NewMultiSourceLyricsProvider(cfg.STTURL)
+	studioPython := strings.TrimSpace(os.Getenv("SERA_STUDIO_ALIGNER_PYTHON"))
+	if studioPython == "" {
+		studioPython = "workers/lyrics_aligner/.venv/bin/python"
+	}
+	studioScript := strings.TrimSpace(os.Getenv("SERA_STUDIO_ALIGNER_SCRIPT"))
+	if studioScript == "" {
+		studioScript = "workers/lyrics_aligner/aligner.py"
+	}
+	if lyricsProvider.ConfigureStudioAligner(studioPython, studioScript) {
+		log.Printf("[music-lyrics] studio aligner enabled (HTDemucs + MMS-FA, zero idle VRAM)")
+	}
 	musicUseCase := musicapp.NewManageMusicUseCase(musicRepo, ytdlp.NewDownloader(), spotifyCatalog, lyricsProvider)
+	vibeRepo := musicvibes.NewJSONVibeRepository("data/music/vibes_cache.json")
+	vibeClassifier := musicvibes.NewOpenRouterVibeClassifier(cfg.OpenRouterAPIKey, cfg.OpenRouterModel)
+	musicUseCase.ConfigureVibes(vibeRepo, vibeClassifier)
+	if cfg.TypeSafeAPIKey != "" {
+		musicUseCase.SetVibeReranker(musicvibes.NewJEVVibeReranker(cfg.TypeSafeAPIKey))
+	}
 
 	toolRegistry := tools.NewRegistry(leaderboardUseCase, musicUseCase)
 
@@ -155,6 +226,7 @@ func main() {
 		leaderboardToConversationBridge{leaderboard: leaderboardUseCase},
 		gameRouterPort,
 	)
+	askUseCase.SetDJCatalogProvider(djCatalogToConversationBridge{music: musicUseCase})
 	turnGateUseCase := turnapp.NewEvaluateTurnUseCase(judgePort)
 
 	handler := httpadapter.NewHandler(

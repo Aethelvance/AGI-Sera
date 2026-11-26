@@ -21,6 +21,7 @@ func (f fakeLLM) StreamReply(
 	_ domain.Prompt,
 	_ []domain.HistoryMessage,
 	_ domain.VisualAwareness,
+	_ domain.SessionMoodSnapshot,
 	gameState domain.LiveGameState,
 	includeGamePrompt bool,
 	_ bool,

@@ -141,28 +141,42 @@ class STTEngine:
             condition_on_previous_text=False,
             word_timestamps=True,
             vad_filter=True,
-            no_speech_threshold=0.65,
+            no_speech_threshold=0.55,
+            log_prob_threshold=-0.85,
+            compression_ratio_threshold=2.1,
         )
         words: list[dict] = []
         for seg in segments:
+            no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+            comp_ratio = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
+            seg_txt = (seg.text or "").strip()
+            if no_speech > 0.45 or avg_logprob < -0.78 or comp_ratio > 2.1:
+                continue
+            if _is_whisper_hallucination(seg_txt):
+                continue
+
             if not seg.words:
-                txt = (seg.text or "").strip()
-                if txt:
+                if seg_txt:
                     words.append(
                         {
-                            "text": txt,
+                            "text": seg_txt,
                             "start_ms": max(0, int((offset_s + seg.start) * 1000)),
                             "end_ms": max(0, int((offset_s + seg.end) * 1000)),
                         }
                     )
                 continue
+            seg_words: list[dict] = []
             for w in seg.words:
                 txt = (w.word or "").strip()
-                if not txt:
+                prob = float(getattr(w, "probability", 1.0) or 1.0)
+                if not txt or prob < 0.22:
                     continue
                 s_ms = max(0, int((offset_s + w.start) * 1000))
                 e_ms = max(s_ms + 80, int((offset_s + w.end) * 1000))
-                words.append({"text": txt, "start_ms": s_ms, "end_ms": e_ms})
+                seg_words.append({"text": txt, "start_ms": s_ms, "end_ms": e_ms})
+            if seg_words and not _is_whisper_hallucination(" ".join(w["text"] for w in seg_words)):
+                words.extend(seg_words)
         detected_lang = getattr(info, "language", "") or ""
         return words, detected_lang
 
@@ -371,6 +385,8 @@ class STTEngine:
             is_last = win_idx + 1 >= total_windows
             progress = 100 if is_last else min(95, int(((win_idx + 1) / float(total_windows)) * 100))
             lines = _build_karaoke_lines(all_words, plain_lyrics, partial=not is_last)
+            if is_last and not (plain_lyrics or "").strip() and not _is_plausible_vocal_transcript(lines, duration_ms):
+                lines = []
             if lines or is_last:
                 yield {
                     "partial": not is_last,
@@ -386,6 +402,160 @@ class STTEngine:
 
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_NON_ALNUM_SPACE_RE = re.compile(r"[^a-z0-9\s]+")
+
+_WHISPER_HALLUCINATION_EXACT = frozenset(
+    {
+        "gracias", "muchas gracias", "gracias por ver", "gracias por escuchar",
+        "suscribete", "suscribete al canal", "suscribanse", "suscribanse al canal",
+        "dale like", "amara org", "thank you", "thanks", "thanks for watching",
+        "thank you for watching", "subscribe", "please subscribe", "you", "bye",
+        "music", "musica", "aplausos", "applause", "aja", "ok", "okay", "si",
+    }
+)
+_WHISPER_HALLUCINATION_SUBSTR = (
+    "suscribete al canal",
+    "suscribanse al canal",
+    "subtitulos realizados por",
+    "subtitulos hechos por",
+    "comunidad de amara",
+    "amara org",
+    "thanks for watching",
+    "thank you for watching",
+    "please subscribe",
+)
+
+
+def _norm_plain_phrase(raw: str) -> str:
+    s = unicodedata.normalize("NFD", (raw or "").lower().strip())
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return " ".join(_NON_ALNUM_SPACE_RE.sub(" ", s).split())
+
+
+def _is_whisper_hallucination(raw: str) -> bool:
+    norm = _norm_plain_phrase(raw)
+    if not norm or norm in _WHISPER_HALLUCINATION_EXACT:
+        return True
+    return any(sub in norm for sub in _WHISPER_HALLUCINATION_SUBSTR)
+
+
+def _is_plausible_vocal_transcript(lines: list[dict], duration_ms: int) -> bool:
+    clean = [ln for ln in lines if not _is_whisper_hallucination(str(ln.get("text") or ""))]
+    total_words = sum(len(_norm_plain_phrase(str(ln.get("text") or "")).split()) for ln in clean)
+    unique = {_norm_plain_phrase(str(ln.get("text") or "")) for ln in clean}
+    is_short = duration_ms > 0 and duration_ms < 50_000
+    if len(clean) < (4 if is_short else 6) or total_words < (14 if is_short else 22):
+        return False
+    if len(unique) <= 2 and len(clean) < 10:
+        return False
+    boundary_hits = sum(1 for ln in clean if (int(ln.get("start_ms") or 0) % 30_000) <= 1200)
+    if len(clean) <= 8 and boundary_hits >= max(3, int(len(clean) * 0.6)):
+        return False
+    return True
+
+
+def _extract_vocal_prosody(
+    audio_f32: np.ndarray,
+    transcript: str,
+    speech_ms: int,
+    rms_history: deque[float] | None = None,
+) -> dict:
+    """Fast (<3ms CPU) prosody analysis: relative vocal energy (dB), F0 pitch stats, and speaking pace."""
+    words = [w for w in (transcript or "").strip().split() if w]
+    if audio_f32.size < int(SAMPLE_RATE * 0.35) or len(words) == 0:
+        return {"confidence": 0.0}
+
+    # 1. Active-frame RMS in dBFS calibrated against rolling session median
+    hop = int(SAMPLE_RATE * 0.02)
+    n_frames = audio_f32.size // hop
+    if n_frames < 5:
+        return {"confidence": 0.0}
+    framed = audio_f32[: n_frames * hop].reshape(n_frames, hop)
+    rms_per_frame = np.sqrt(np.mean(framed * framed, axis=1) + 1e-10)
+    active = rms_per_frame[rms_per_frame >= 0.008]
+    if active.size < 4:
+        active = rms_per_frame
+    mean_rms = float(np.percentile(active, 75))
+    rms_db = float(20.0 * np.log10(max(1e-5, mean_rms)))
+
+    baseline_db = rms_db
+    has_baseline = False
+    if rms_history is not None:
+        if len(rms_history) >= 2:
+            baseline_db = float(statistics.median(rms_history))
+            has_baseline = True
+        rms_history.append(rms_db)
+    rms_rel_db = rms_db - baseline_db if has_baseline else (rms_db + 26.0)
+
+    if rms_rel_db >= 3.2:
+        energy = "alta"
+    elif rms_rel_db <= -3.2:
+        energy = "baja"
+    else:
+        energy = "media"
+
+    # 2. Lightweight F0 pitch estimation via autocorrelation on 40ms frames (80..340 Hz)
+    win = int(SAMPLE_RATE * 0.04)
+    p_hop = int(SAMPLE_RATE * 0.03)
+    lag_min = int(SAMPLE_RATE / 340.0)
+    lag_max = int(SAMPLE_RATE / 80.0)
+    pitches: list[float] = []
+    max_frames = min(90, max(0, (audio_f32.size - win) // p_hop))
+    for i in range(max_frames):
+        seg = audio_f32[i * p_hop : i * p_hop + win]
+        seg = seg - float(np.mean(seg))
+        e0 = float(np.dot(seg, seg))
+        if e0 < 1e-4:
+            continue
+        corr = np.correlate(seg, seg, mode="full")[win - 1 :]
+        if corr.size <= lag_max:
+            continue
+        sub = corr[lag_min:lag_max]
+        best_idx = int(np.argmax(sub))
+        peak = float(sub[best_idx]) / max(1e-8, e0)
+        if peak >= 0.48:
+            pitches.append(SAMPLE_RATE / float(lag_min + best_idx))
+
+    pitch_mean = float(statistics.mean(pitches)) if pitches else 0.0
+    pitch_std = float(statistics.pstdev(pitches)) if len(pitches) >= 3 else 0.0
+    pitch_cv = (pitch_std / max(80.0, pitch_mean)) if pitch_mean > 0 else 0.0
+
+    # 3. Speaking pace (words per second)
+    dur_s = max(0.35, float(speech_ms) / 1000.0)
+    wps = len(words) / dur_s
+    if wps >= 3.4:
+        pace = "rapido"
+    elif wps <= 1.65:
+        pace = "pausado"
+    else:
+        pace = "normal"
+
+    # 4. Vocal tone label
+    if energy == "alta" and pitch_cv >= 0.14 and rms_rel_db >= 4.5:
+        tone = "tenso"
+    elif pitch_cv >= 0.21:
+        tone = "expresivo"
+    elif len(pitches) >= 4 and pitch_cv <= 0.09:
+        tone = "plano"
+    else:
+        tone = "expresivo" if energy == "alta" else "plano" if energy == "baja" else "normal"
+
+    # 5. Conservative confidence: short 1-2 word replies never trigger strong emotional assumptions
+    len_conf = min(1.0, len(words) / 4.0)
+    dur_conf = min(1.0, dur_s / 1.2)
+    voiced_conf = min(1.0, len(pitches) / 6.0)
+    confidence = round(max(0.0, min(0.92, 0.35 * len_conf + 0.35 * dur_conf + 0.30 * voiced_conf)), 2)
+
+    return {
+        "energy": energy,
+        "pace": pace,
+        "tone": tone,
+        "pitchMeanHz": round(pitch_mean, 1),
+        "pitchStdHz": round(pitch_std, 1),
+        "wordsPerSec": round(wps, 2),
+        "rmsRelDb": round(rms_rel_db, 2),
+        "confidence": confidence,
+    }
 
 
 def _norm_lyric_token(raw: str) -> str:
@@ -663,6 +833,7 @@ async def ws_transcribe(ws: WebSocket):
     # pending_prefix merges seamlessly onto the active utterance!
     pending_prefix = ""
     pending_deadline = 0.0
+    prosody_rms_history: deque[float] = deque(maxlen=12)
 
     def reset_utterance() -> None:
         nonlocal speech_chunks, speech_samples, active_speech_frames, in_speech, onset_streak, silence_streak, last_partial_text
@@ -810,6 +981,7 @@ async def ws_transcribe(ws: WebSocket):
                         final_text = combine_text(final_raw)
                         pending_prefix = ""
                         pending_deadline = 0.0
+                        prosody = _extract_vocal_prosody(buf, final_text, speech_ms, prosody_rms_history)
 
                         await ws.send_json(
                             {
@@ -818,6 +990,7 @@ async def ws_transcribe(ws: WebSocket):
                                 "speechMs": speech_ms,
                                 "silenceMs": silence_ms,
                                 "forcedCommit": False,
+                                "prosody": prosody,
                             }
                         )
 

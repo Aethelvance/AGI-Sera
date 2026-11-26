@@ -1,9 +1,34 @@
 import { DEFAULT_SWARM_CONFIG } from '../../avatar/domain/SwarmConfig'
+import type { CameraBasis } from '../../music/infrastructure/karaoke/ParticleKaraokeEngine'
 
 const PARTICLE_COUNT = DEFAULT_SWARM_CONFIG.particleCount
-const GLYPH_BUDGET = 9600
+const GLYPH_BUDGET = 9200
 const CANVAS_W = 1024
 const CANVAS_H = 512
+
+// Fixed particle slot layout for ZERO-SHUFFLE real-time Volume Meter (60 FPS smooth while moving hand!)
+const BAR_FRAME_COUNT = 720
+const BAR_NOTCH_COUNT = 140
+const BAR_FILL_COUNT = 2240
+const BAR_TOTAL = BAR_FRAME_COUNT + BAR_NOTCH_COUNT + BAR_FILL_COUNT // 3100
+const DIGIT_SLOT_SIZE = 540
+const DIGIT_SLOTS = 4 // hundreds, tens, ones, '%' -> 2160 particles
+const DIGIT_START = BAR_TOTAL // 3100
+const LABEL_START = DIGIT_START + DIGIT_SLOT_SIZE * DIGIT_SLOTS // 5260
+const LABEL_SIZE = 1540
+const VOLUME_TOTAL = LABEL_START + LABEL_SIZE // 6800
+
+const DEFAULT_BASIS: CameraBasis = {
+  rx: 1,
+  ry: 0,
+  rz: 0,
+  ux: 0,
+  uy: 1,
+  uz: 0,
+  fx: 0,
+  fy: 0,
+  fz: 1,
+}
 
 export type HologramMode = 'none' | 'volume' | 'skip_next' | 'skip_prev' | 'download' | 'leaderboard'
 
@@ -13,12 +38,19 @@ export interface LeaderboardHologramRow {
   readonly wave?: number
 }
 
+function hash01(n: number): number {
+  const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123
+  return x - Math.floor(x)
+}
+
 /**
- * Unified 14,000-particle holographic UI renderer for Zero-HUD Sera:
- * - Volume Meter + Percentage (10%-200% BOOST) when using ✋ + ✌️
+ * Unified 14,000-particle camera-facing holographic UI renderer for Zero-HUD Sera:
+ * - Volume Meter + Percentage (8%-200% BOOST): 100% parametric fixed-slot bar + per-digit cached glyphs
+ *   so moving your hand rapidly NEVER scrambles particles into a cloud!
  * - Next / Previous Double-Triangle Skip Icons (▶▶ / ◀◀) on ✋ + 🤏 crossfade
  * - Music Download Progress Ring + Percentage while yt-dlp prepares a song
  * - 3D Particle Leaderboard synchronized to Sera's speech (stays until she finishes answering!)
+ * - Unused particles stay seamlessly inside Sera's rimless living nebula (meta.y = -1.0).
  */
 export class ParticleHologramEngine {
   private mode: HologramMode = 'none'
@@ -30,6 +62,7 @@ export class ParticleHologramEngine {
   private speechFinishedAt = -1
 
   private volumePercent = 100
+  private smoothVolumePercent = 100
   private labelText = ''
   private lastRenderSignature = ''
   private glyphCount = 0
@@ -37,23 +70,199 @@ export class ParticleHologramEngine {
   private readonly curPos = new Float32Array(PARTICLE_COUNT * 3)
   private readonly targetPos = new Float32Array(GLYPH_BUDGET * 3)
   private readonly targetColor = new Float32Array(GLYPH_BUDGET * 3)
-  private readonly haloAngle = new Float32Array(PARTICLE_COUNT)
-  private readonly haloRadius = new Float32Array(PARTICLE_COUNT)
-  private readonly haloZ = new Float32Array(PARTICLE_COUNT)
+
+  // Precomputed parametric volume bar local coordinates & normalized fill thresholds [0..1]
+  private readonly barLocalPos = new Float32Array(BAR_TOTAL * 3)
+  private readonly barFillNorm = new Float32Array(BAR_FILL_COUNT)
+
+  // Cached single-character glyph local offsets (lazy-initialized once per char: '0'-'9', '%')
+  private readonly charGlyphCache = new Map<string, Float32Array>()
+  private readonly labelGlyphCache = new Map<string, Float32Array>()
 
   private ctx: CanvasRenderingContext2D | null = null
+  private charCtx: CanvasRenderingContext2D | null = null
 
   constructor() {
     for (let i = 0; i < PARTICLE_COUNT; i++) {
       const a = (i * 2.3999632) % (Math.PI * 2)
-      const r = 1.9 + ((i * 19) % 100) * 0.025
-      this.haloAngle[i] = a
-      this.haloRadius[i] = r
-      this.haloZ[i] = -1.1 + (((i * 23) % 100) / 100 - 0.5) * 1.1
+      const r = 1.8 + hash01(i * 1.93) * 2.1
       this.curPos[i * 3] = Math.cos(a) * r
       this.curPos[i * 3 + 1] = Math.sin(a) * r * 0.7
-      this.curPos[i * 3 + 2] = this.haloZ[i]
+      this.curPos[i * 3 + 2] = (hash01(i * 3.11) - 0.5) * 1.4
     }
+    this.initParametricVolumeBar()
+  }
+
+  private initParametricVolumeBar(): void {
+    const halfW = 2.18
+    const halfH = 0.175
+    const barY = -0.22
+
+    // 1. Crisp rectangular frame border (0 .. BAR_FRAME_COUNT - 1)
+    const perim = 4 * halfW + 4 * halfH
+    for (let i = 0; i < BAR_FRAME_COUNT; i++) {
+      const d = (i / BAR_FRAME_COUNT) * perim
+      let lx = 0
+      let ly = 0
+      if (d < 2 * halfW) {
+        lx = -halfW + d
+        ly = barY + halfH
+      } else if (d < 2 * halfW + 2 * halfH) {
+        lx = halfW
+        ly = barY + halfH - (d - 2 * halfW)
+      } else if (d < 4 * halfW + 2 * halfH) {
+        lx = halfW - (d - (2 * halfW + 2 * halfH))
+        ly = barY - halfH
+      } else {
+        lx = -halfW
+        ly = barY - halfH + (d - (4 * halfW + 2 * halfH))
+      }
+      const i3 = i * 3
+      this.barLocalPos[i3] = lx + (hash01(i * 2.1) - 0.5) * 0.014
+      this.barLocalPos[i3 + 1] = ly + (hash01(i * 3.7) - 0.5) * 0.014
+      this.barLocalPos[i3 + 2] = 0.02
+    }
+
+    // 2. Center 100% notch marker (BAR_FRAME_COUNT .. BAR_FRAME_COUNT + BAR_NOTCH_COUNT - 1)
+    for (let i = 0; i < BAR_NOTCH_COUNT; i++) {
+      const t = i / Math.max(1, BAR_NOTCH_COUNT - 1)
+      const idx = (BAR_FRAME_COUNT + i) * 3
+      this.barLocalPos[idx] = (hash01(i * 4.3) - 0.5) * 0.032
+      this.barLocalPos[idx + 1] = barY + (t - 0.5) * (halfH * 2.85)
+      this.barLocalPos[idx + 2] = 0.08
+    }
+
+    // 3. Dense volumetric fill interior (fixed index -> fixed x/y -> ZERO shuffling!)
+    const cols = 160
+    const rows = Math.ceil(BAR_FILL_COUNT / cols)
+    const innerHalfW = halfW - 0.055
+    const innerHalfH = halfH - 0.045
+    for (let i = 0; i < BAR_FILL_COUNT; i++) {
+      const col = i % cols
+      const row = Math.floor(i / cols)
+      const normX = (col + hash01(i * 1.73) * 0.85) / cols
+      const normY = (row + hash01(i * 2.97) * 0.85) / rows
+      const idx = (BAR_FRAME_COUNT + BAR_NOTCH_COUNT + i) * 3
+      this.barLocalPos[idx] = -innerHalfW + normX * (innerHalfW * 2)
+      this.barLocalPos[idx + 1] = barY - innerHalfH + normY * (innerHalfH * 2)
+      this.barLocalPos[idx + 2] = (hash01(i * 5.19) - 0.5) * 0.14
+      this.barFillNorm[i] = normX
+    }
+  }
+
+  private ensureCanvas(): CanvasRenderingContext2D | null {
+    if (this.ctx) return this.ctx
+    if (typeof document === 'undefined') return null
+    const c = document.createElement('canvas')
+    c.width = CANVAS_W
+    c.height = CANVAS_H
+    this.ctx = c.getContext('2d', { willReadFrequently: true })
+    return this.ctx
+  }
+
+  private ensureCharCanvas(): CanvasRenderingContext2D | null {
+    if (this.charCtx) return this.charCtx
+    if (typeof document === 'undefined') return null
+    const c = document.createElement('canvas')
+    c.width = 160
+    c.height = 192
+    this.charCtx = c.getContext('2d', { willReadFrequently: true })
+    return this.charCtx
+  }
+
+  private getDigitGlyph(ch: string): Float32Array {
+    const cached = this.charGlyphCache.get(ch)
+    if (cached) return cached
+
+    const out = new Float32Array(DIGIT_SLOT_SIZE * 3)
+    const ctx = this.ensureCharCanvas()
+    if (!ctx) {
+      this.charGlyphCache.set(ch, out)
+      return out
+    }
+
+    const w = 160
+    const h = 192
+    ctx.clearRect(0, 0, w, h)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.font = '800 132px system-ui, -apple-system, "Segoe UI", sans-serif'
+    ctx.fillStyle = '#ffffff'
+    ctx.fillText(ch, w * 0.5, h * 0.52)
+
+    const img = ctx.getImageData(0, 0, w, h).data
+    const xs: number[] = []
+    const ys: number[] = []
+    for (let py = 0; py < h; py += 2) {
+      for (let px = 0; px < w; px += 2) {
+        if (img[(py * w + px) * 4 + 3] >= 115) {
+          xs.push(px)
+          ys.push(py)
+        }
+      }
+    }
+
+    const total = xs.length
+    if (total > 0) {
+      const scale = 0.0056
+      for (let i = 0; i < DIGIT_SLOT_SIZE; i++) {
+        const s = Math.min(total - 1, Math.floor((i * total) / DIGIT_SLOT_SIZE))
+        const i3 = i * 3
+        out[i3] = (xs[s] - w * 0.5 + (hash01(i * 1.9) - 0.5) * 1.4) * scale
+        out[i3 + 1] = (h * 0.5 - ys[s] + (hash01(i * 3.1) - 0.5) * 1.4) * scale
+        out[i3 + 2] = (hash01(i * 5.3) - 0.35) * 0.18
+      }
+    }
+
+    this.charGlyphCache.set(ch, out)
+    return out
+  }
+
+  private getLabelGlyph(text: string): Float32Array {
+    const cached = this.labelGlyphCache.get(text)
+    if (cached) return cached
+
+    const out = new Float32Array(LABEL_SIZE * 3)
+    const ctx = this.ensureCanvas()
+    if (!ctx) {
+      this.labelGlyphCache.set(text, out)
+      return out
+    }
+
+    ctx.clearRect(0, 0, CANVAS_W, CANVAS_H)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.font = '700 44px system-ui, -apple-system, "Segoe UI", sans-serif'
+    ctx.fillStyle = '#ffffff'
+    ctx.fillText(text, CANVAS_W * 0.5, CANVAS_H * 0.5)
+
+    const img = ctx.getImageData(0, 0, CANVAS_W, CANVAS_H).data
+    const xs: number[] = []
+    const ys: number[] = []
+    for (let py = 180; py < 332; py += 2) {
+      for (let px = 120; px < CANVAS_W - 120; px += 2) {
+        if (img[(py * CANVAS_W + px) * 4 + 3] >= 110) {
+          xs.push(px)
+          ys.push(py)
+        }
+      }
+    }
+
+    const total = xs.length
+    if (total > 0) {
+      const scaleX = 5.4 / CANVAS_W
+      const scaleY = 2.8 / CANVAS_H
+      for (let i = 0; i < LABEL_SIZE; i++) {
+        const s = Math.min(total - 1, Math.floor((i * total) / LABEL_SIZE))
+        const i3 = i * 3
+        out[i3] = (xs[s] - CANVAS_W * 0.5) * scaleX
+        out[i3 + 1] = (CANVAS_H * 0.5 - ys[s]) * scaleY - 0.78
+        out[i3 + 2] = (hash01(i * 4.7) - 0.5) * 0.08
+      }
+    }
+
+    this.labelGlyphCache.set(text, out)
+    return out
   }
 
   isActive(): boolean {
@@ -74,20 +283,82 @@ export class ParticleHologramEngine {
     this.lastRenderSignature = ''
   }
 
-  showVolume(percent: number): void {
-    const pct = Math.max(0, Math.min(200, Math.round(percent)))
-    this.mode = 'volume'
-    this.volumePercent = pct
-    this.holdTimer = 0.85
-    const sig = `vol:${pct}`
-    if (sig !== this.lastRenderSignature) {
-      this.lastRenderSignature = sig
-      this.rasterizeVolume(pct)
+  /**
+   * Adopts live 3D particle coordinates from an outgoing stage (Karaoke lyrics, Mini-Game, etc.)
+   * sorted left-to-right along the camera's right vector so transitioning into Volume / Skip /
+   * Download / Leaderboard morphs directly without ever collapsing back into the cloud.
+   */
+  adoptExternalPositions(
+    livePos: Float32Array,
+    liveMeta: Float32Array,
+    cameraBasis: CameraBasis = DEFAULT_BASIS,
+    startBlend = 1.0,
+  ): void {
+    const valid: number[] = []
+    const proj: number[] = []
+    const count = Math.min(PARTICLE_COUNT, Math.floor(livePos.length / 3), Math.floor(liveMeta.length / 2))
+    const rx = cameraBasis.rx
+    const ry = cameraBasis.ry
+    const rz = cameraBasis.rz
+
+    for (let i = 0; i < count; i++) {
+      if (liveMeta[i * 2 + 1] >= 0) {
+        valid.push(i)
+        const i3 = i * 3
+        proj.push(livePos[i3] * rx + livePos[i3 + 1] * ry + livePos[i3 + 2] * rz)
+      }
+    }
+
+    if (valid.length > 0) {
+      const order = Array.from({ length: valid.length }, (_, k) => k)
+      order.sort((a, b) => proj[a] - proj[b])
+      const sortedCount = order.length
+
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const srcIdx = valid[order[Math.floor((i * sortedCount) / PARTICLE_COUNT)]]
+        const s3 = srcIdx * 3
+        const i3 = i * 3
+        this.curPos[i3] = livePos[s3]
+        this.curPos[i3 + 1] = livePos[s3 + 1]
+        this.curPos[i3 + 2] = livePos[s3 + 2]
+      }
+    }
+
+    this.visualBlend = Math.max(this.visualBlend, Math.min(1, startBlend))
+  }
+
+  /** Reseed newly activated slots when morphing directly between two hologram modes (e.g. Skip <-> Volume). */
+  private bridgeModeCurPos(prevMode: HologramMode): void {
+    if (prevMode === 'none') return
+    const prevCount = prevMode === 'volume' ? VOLUME_TOTAL : this.glyphCount
+    if (prevCount <= 0 || prevCount >= GLYPH_BUDGET) return
+    for (let i = prevCount; i < GLYPH_BUDGET; i++) {
+      const src = Math.floor(((i - prevCount) * prevCount) / Math.max(1, GLYPH_BUDGET - prevCount))
+      const s3 = src * 3
+      const i3 = i * 3
+      this.curPos[i3] = this.curPos[s3]
+      this.curPos[i3 + 1] = this.curPos[s3 + 1]
+      this.curPos[i3 + 2] = this.curPos[s3 + 2]
     }
   }
 
+  showVolume(percent: number): void {
+    const pct = Math.max(0, Math.min(200, Math.round(percent)))
+    if (this.mode !== 'volume') {
+      this.bridgeModeCurPos(this.mode)
+      this.smoothVolumePercent = pct
+    }
+    this.mode = 'volume'
+    this.volumePercent = pct
+    this.holdTimer = 0.95
+  }
+
   showSkip(direction: 'next' | 'prev', trackTitle?: string): void {
-    this.mode = direction === 'next' ? 'skip_next' : 'skip_prev'
+    const nextMode: HologramMode = direction === 'next' ? 'skip_next' : 'skip_prev'
+    if (this.mode !== nextMode) {
+      this.bridgeModeCurPos(this.mode)
+    }
+    this.mode = nextMode
     this.holdTimer = 1.15
     this.labelText = (trackTitle ?? '').slice(0, 26)
     const sig = `skip:${direction}:${this.labelText}`
@@ -99,6 +370,9 @@ export class ParticleHologramEngine {
 
   showDownloadProgress(percent: number, title?: string): void {
     const pct = Math.max(0, Math.min(100, Math.round(percent)))
+    if (this.mode !== 'download') {
+      this.bridgeModeCurPos(this.mode)
+    }
     this.mode = 'download'
     this.holdTimer = pct >= 100 ? 0.65 : 3.5
     this.labelText = (title ?? 'PREPARANDO').slice(0, 24)
@@ -110,26 +384,19 @@ export class ParticleHologramEngine {
   }
 
   showLeaderboard(gameTitle: string, rows: readonly LeaderboardHologramRow[]): void {
+    if (this.mode !== 'leaderboard') {
+      this.bridgeModeCurPos(this.mode)
+    }
     this.mode = 'leaderboard'
     this.modeAge = 0
     this.speechSeenDuringLeaderboard = false
     this.speechFinishedAt = -1
-    this.holdTimer = 20 // safety upper bound; primarily dismissed once Sera finishes speaking!
+    this.holdTimer = 20
     const sig = `lb:${gameTitle}:${rows.map((r) => `${r.playerName}:${r.score}`).join('|')}`
     if (sig !== this.lastRenderSignature) {
       this.lastRenderSignature = sig
       this.rasterizeLeaderboard(gameTitle, rows)
     }
-  }
-
-  private ensureCanvas(): CanvasRenderingContext2D | null {
-    if (this.ctx) return this.ctx
-    if (typeof document === 'undefined') return null
-    const c = document.createElement('canvas')
-    c.width = CANVAS_W
-    c.height = CANVAS_H
-    this.ctx = c.getContext('2d', { willReadFrequently: true })
-    return this.ctx
   }
 
   private sampleCanvasToParticles(step = 4): void {
@@ -174,54 +441,12 @@ export class ParticleHologramEngine {
       const i3 = i * 3
       this.targetPos[i3] = (xs[s] - CANVAS_W * 0.5) * scaleX
       this.targetPos[i3 + 1] = (CANVAS_H * 0.5 - ys[s]) * scaleY
-      this.targetPos[i3 + 2] = (((i * 29) % 100) / 100 - 0.5) * 0.12
+      this.targetPos[i3 + 2] = (hash01(i * 2.9) - 0.5) * 0.16
       this.targetColor[i3] = rs[s] * 1.15
       this.targetColor[i3 + 1] = gs[s] * 1.15
       this.targetColor[i3 + 2] = bs[s] * 1.15
     }
     this.glyphCount = count
-  }
-
-  private rasterizeVolume(pct: number): void {
-    const ctx = this.ensureCanvas()
-    if (!ctx) return
-    ctx.clearRect(0, 0, CANVAS_W, CANVAS_H)
-    const isBoost = pct > 100
-
-    // Sleek glowing horizontal volume bar (split at 100% mark)
-    const barX = 160
-    const barY = 278
-    const barW = 704
-    const barH = 38
-    ctx.strokeStyle = 'rgba(200,220,255,0.65)'
-    ctx.lineWidth = 6
-    ctx.strokeRect(barX, barY, barW, barH)
-
-    const fillW = Math.max(8, Math.round((pct / 200) * barW))
-    const grad = ctx.createLinearGradient(barX, barY, barX + barW, barY)
-    grad.addColorStop(0, '#38bdf8')
-    grad.addColorStop(0.5, '#f4f6fa')
-    grad.addColorStop(0.75, '#f43f5e')
-    grad.addColorStop(1, '#fbbf24')
-    ctx.fillStyle = grad
-    ctx.fillRect(barX + 4, barY + 4, Math.max(4, fillW - 8), barH - 8)
-
-    // 100% notch marker in middle
-    ctx.fillStyle = '#ffffff'
-    ctx.fillRect(barX + barW * 0.5 - 3, barY - 12, 6, barH + 24)
-
-    // Bold percentage readout above bar
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    ctx.font = '800 116px system-ui, -apple-system, sans-serif'
-    ctx.fillStyle = isBoost ? '#fbbf24' : '#ffffff'
-    ctx.fillText(`${pct}%`, CANVAS_W * 0.5, 162)
-
-    ctx.font = '700 34px system-ui, -apple-system, sans-serif'
-    ctx.fillStyle = isBoost ? '#f472b6' : '#7dd3fc'
-    ctx.fillText(isBoost ? 'BOOST FIESTA' : 'VOLUMEN', CANVAS_W * 0.5, 372)
-
-    this.sampleCanvasToParticles(4)
   }
 
   private rasterizeSkip(direction: 'next' | 'prev', title: string): void {
@@ -241,7 +466,6 @@ export class ParticleHologramEngine {
     }
     ctx.fillStyle = grad
 
-    // Double triangle skip icon (▶▶ or ◀◀)
     const drawTri = (ox: number, dir: number) => {
       ctx.beginPath()
       ctx.moveTo(ox + dir * 82, cy)
@@ -278,14 +502,12 @@ export class ParticleHologramEngine {
     const cy = 220
     const r = 132
 
-    // Background faint ring
     ctx.beginPath()
     ctx.arc(cx, cy, r, 0, Math.PI * 2)
     ctx.strokeStyle = 'rgba(180,200,255,0.35)'
     ctx.lineWidth = 10
     ctx.stroke()
 
-    // Active progress arc
     const startAngle = -Math.PI * 0.5
     const endAngle = startAngle + Math.PI * 2 * Math.max(0.03, pct / 100)
     const grad = ctx.createLinearGradient(cx - r, cy - r, cx + r, cy + r)
@@ -324,7 +546,6 @@ export class ParticleHologramEngine {
     ctx.fillStyle = '#fbbf24'
     ctx.fillText(gameTitle.toUpperCase(), cx, 78)
 
-    // Subtle divider line
     ctx.fillStyle = 'rgba(255,255,255,0.45)'
     ctx.fillRect(210, 118, 604, 4)
 
@@ -356,6 +577,218 @@ export class ParticleHologramEngine {
     this.sampleCanvasToParticles(4)
   }
 
+  private stepParametricVolume(
+    dt: number,
+    bass: number,
+    b: CameraBasis,
+    outPos: Float32Array,
+    outCol: Float32Array,
+    outMeta: Float32Array,
+  ): void {
+    // Fast smooth volume readout so bar + digits respond instantaneously without jitter
+    this.smoothVolumePercent += (this.volumePercent - this.smoothVolumePercent) * Math.min(1, dt * 22)
+    const displayPct = Math.max(0, Math.min(200, Math.round(this.smoothVolumePercent)))
+    const fillNorm = Math.max(0, Math.min(1, this.smoothVolumePercent / 200))
+    const isBoost = displayPct > 100
+    const boostGlow = isBoost ? 1.15 + bass * 0.22 : 1.0
+
+    const barSpring = 1 - Math.exp(-18.0 * dt)
+    const digitSpring = 1 - Math.exp(-26.0 * dt)
+
+    // 1. Fixed-index Volume Bar (0 .. BAR_TOTAL - 1)
+    for (let i = 0; i < BAR_TOTAL; i++) {
+      const i3 = i * 3
+      const i2 = i * 2
+      const lx = this.barLocalPos[i3]
+      const ly = this.barLocalPos[i3 + 1]
+      let lz = this.barLocalPos[i3 + 2] + 0.35
+
+      let r = 0.78
+      let g = 0.88
+      let bl = 1.05
+      let sz = 0.84
+      let al = 0.72
+
+      if (i < BAR_FRAME_COUNT) {
+        // Outer bar frame
+        r = isBoost ? 1.15 : 0.78
+        g = isBoost ? 0.82 : 0.9
+        bl = isBoost ? 0.55 : 1.1
+        sz = 0.78
+        al = 0.72
+      } else if (i < BAR_FRAME_COUNT + BAR_NOTCH_COUNT) {
+        // 100% center notch
+        r = 1.25
+        g = 1.25
+        bl = 1.25
+        sz = 0.95
+        al = 0.95
+      } else {
+        const fillIdx = i - (BAR_FRAME_COUNT + BAR_NOTCH_COUNT)
+        const n = this.barFillNorm[fillIdx]
+        if (n <= fillNorm) {
+          // Lit active volume gradient: electric cyan -> crisp white -> neon magenta -> solar gold BOOST
+          if (n <= 0.5) {
+            const k = n * 2
+            r = (0.24 + k * 0.78) * boostGlow
+            g = (0.86 + k * 0.16) * boostGlow
+            bl = 1.15 * boostGlow
+          } else {
+            const k = (n - 0.5) * 2
+            r = (1.12 + k * 0.22) * boostGlow
+            g = (0.42 + k * 0.54) * boostGlow
+            bl = (0.98 - k * 0.68) * boostGlow
+          }
+          lz += 0.12 + bass * 0.06
+          sz = 0.96
+          al = 0.98
+        } else {
+          // Unlit subtle scale track
+          r = 0.26
+          g = 0.34
+          bl = 0.52
+          lz -= 0.06
+          sz = 0.58
+          al = 0.16
+        }
+      }
+
+      const tx = lx * b.rx + ly * b.ux + lz * b.fx
+      const ty = lx * b.ry + ly * b.uy + lz * b.fy
+      const tz = lx * b.rz + ly * b.uz + lz * b.fz
+
+      this.curPos[i3] += (tx - this.curPos[i3]) * barSpring
+      this.curPos[i3 + 1] += (ty - this.curPos[i3 + 1]) * barSpring
+      this.curPos[i3 + 2] += (tz - this.curPos[i3 + 2]) * barSpring
+
+      outPos[i3] = this.curPos[i3]
+      outPos[i3 + 1] = this.curPos[i3 + 1]
+      outPos[i3 + 2] = this.curPos[i3 + 2]
+      outCol[i3] = r
+      outCol[i3 + 1] = g
+      outCol[i3 + 2] = bl
+      outMeta[i2] = sz
+      outMeta[i2 + 1] = al
+    }
+
+    // 2. Fixed-slot Per-Digit Readout (hundreds, tens, ones, '%') -> ZERO particle scrambling!
+    const hundreds = Math.floor(displayPct / 100)
+    const tens = Math.floor((displayPct % 100) / 10)
+    const ones = displayPct % 10
+    const showHundreds = displayPct >= 100
+    const showTens = displayPct >= 10
+
+    const slotChars: Array<string | null> = [
+      showHundreds ? String(hundreds) : null,
+      showTens ? String(tens) : null,
+      String(ones),
+      '%',
+    ]
+    const activeSlotsCount = (showHundreds ? 1 : 0) + (showTens ? 1 : 0) + 2
+    const charStep = 0.58
+    const firstActiveX = -((activeSlotsCount - 1) * charStep) * 0.5
+    const digitY = 0.62
+
+    let visibleOrder = 0
+    for (let slot = 0; slot < DIGIT_SLOTS; slot++) {
+      const ch = slotChars[slot]
+      const baseParticle = DIGIT_START + slot * DIGIT_SLOT_SIZE
+      if (!ch) {
+        for (let k = 0; k < DIGIT_SLOT_SIZE; k++) {
+          const idx2 = (baseParticle + k) * 2
+          outMeta[idx2] = 1.0
+          outMeta[idx2 + 1] = -1.0 // Return unused leading-zero slot cleanly to Sera's nebula
+        }
+        continue
+      }
+
+      const cx = firstActiveX + visibleOrder * charStep
+      visibleOrder++
+      const glyph = this.getDigitGlyph(ch)
+      const isPercentSign = ch === '%'
+
+      for (let k = 0; k < DIGIT_SLOT_SIZE; k++) {
+        const pIdx = baseParticle + k
+        const p3 = pIdx * 3
+        const p2 = pIdx * 2
+        const k3 = k * 3
+
+        const lx = cx + glyph[k3]
+        const ly = digitY + glyph[k3 + 1]
+        const lz = 0.48 + glyph[k3 + 2]
+
+        const tx = lx * b.rx + ly * b.ux + lz * b.fx
+        const ty = lx * b.ry + ly * b.uy + lz * b.fy
+        const tz = lx * b.rz + ly * b.uz + lz * b.fz
+
+        this.curPos[p3] += (tx - this.curPos[p3]) * digitSpring
+        this.curPos[p3 + 1] += (ty - this.curPos[p3 + 1]) * digitSpring
+        this.curPos[p3 + 2] += (tz - this.curPos[p3 + 2]) * digitSpring
+
+        outPos[p3] = this.curPos[p3]
+        outPos[p3 + 1] = this.curPos[p3 + 1]
+        outPos[p3 + 2] = this.curPos[p3 + 2]
+
+        if (isBoost) {
+          outCol[p3] = (isPercentSign ? 1.15 : 1.32) * boostGlow
+          outCol[p3 + 1] = (isPercentSign ? 0.72 : 1.05) * boostGlow
+          outCol[p3 + 2] = (isPercentSign ? 0.88 : 0.36) * boostGlow
+        } else {
+          outCol[p3] = isPercentSign ? 0.65 : 1.18
+          outCol[p3 + 1] = isPercentSign ? 0.98 : 1.22
+          outCol[p3 + 2] = 1.28
+        }
+        outMeta[p2] = 0.96
+        outMeta[p2 + 1] = 0.98
+      }
+    }
+
+    // 3. Cached Stable Bottom Label ('VOLUMEN' vs 'BOOST FIESTA')
+    const labelStr = isBoost ? 'BOOST FIESTA' : 'VOLUMEN'
+    const labelPts = this.getLabelGlyph(labelStr)
+    for (let k = 0; k < LABEL_SIZE; k++) {
+      const pIdx = LABEL_START + k
+      const p3 = pIdx * 3
+      const p2 = pIdx * 2
+      const k3 = k * 3
+
+      const lx = labelPts[k3]
+      const ly = labelPts[k3 + 1]
+      const lz = 0.36 + labelPts[k3 + 2]
+
+      const tx = lx * b.rx + ly * b.ux + lz * b.fx
+      const ty = lx * b.ry + ly * b.uy + lz * b.fy
+      const tz = lx * b.rz + ly * b.uz + lz * b.fz
+
+      this.curPos[p3] += (tx - this.curPos[p3]) * barSpring
+      this.curPos[p3 + 1] += (ty - this.curPos[p3 + 1]) * barSpring
+      this.curPos[p3 + 2] += (tz - this.curPos[p3 + 2]) * barSpring
+
+      outPos[p3] = this.curPos[p3]
+      outPos[p3 + 1] = this.curPos[p3 + 1]
+      outPos[p3 + 2] = this.curPos[p3 + 2]
+
+      outCol[p3] = isBoost ? 1.22 : 0.56
+      outCol[p3 + 1] = isBoost ? 0.56 : 0.92
+      outCol[p3 + 2] = isBoost ? 0.92 : 1.18
+      outMeta[p2] = 0.84
+      outMeta[p2 + 1] = 0.88
+    }
+
+    // 4. All remaining particles stay cleanly inside Sera's rimless living nebula!
+    for (let i = VOLUME_TOTAL; i < PARTICLE_COUNT; i++) {
+      const i2 = i * 2
+      outMeta[i2] = 1.0
+      outMeta[i2 + 1] = -1.0
+    }
+  }
+
+  /**
+   * Steps the active 3D particle hologram.
+   * Returns `true` when the hologram just expired AND `directHandoffToUnderlying` is true so the
+   * caller can morph particles directly into the underlying stage (e.g. 3D Karaoke lyrics) on the
+   * exact same frame without ever collapsing back into the nebula cloud.
+   */
   step(
     dt: number,
     seraBusySpeakingOrThinking: boolean,
@@ -363,7 +796,9 @@ export class ParticleHologramEngine {
     outPos: Float32Array,
     outCol: Float32Array,
     outMeta: Float32Array,
-  ): void {
+    cameraBasis: CameraBasis = DEFAULT_BASIS,
+    directHandoffToUnderlying = false,
+  ): boolean {
     this.elapsed += dt
 
     if (this.mode !== 'none') {
@@ -375,7 +810,6 @@ export class ParticleHologramEngine {
         } else if (this.speechSeenDuringLeaderboard && this.speechFinishedAt < 0) {
           this.speechFinishedAt = this.modeAge
         }
-        // Hold while Sera thinks/speaks + 1.35s graceful reading tail (min 3.8s total)
         const doneAfterSpeech =
           this.speechFinishedAt >= 0 &&
           this.modeAge - this.speechFinishedAt >= 1.35 &&
@@ -392,24 +826,40 @@ export class ParticleHologramEngine {
       }
     }
 
-    const wantBlend = this.mode !== 'none' && this.glyphCount > 0 ? 1 : 0
-    const blendRate = wantBlend > this.visualBlend ? 8.5 : 4.2
+    const hasContent = this.mode === 'volume' || (this.mode !== 'none' && this.glyphCount > 0)
+    if (!hasContent && directHandoffToUnderlying) {
+      // Hand off immediately to underlying 3D Karaoke without fading visualBlend down to 0!
+      this.visualBlend = 0
+      return true
+    }
+
+    const wantBlend = hasContent ? 1 : 0
+    const blendRate = wantBlend > this.visualBlend ? 9.5 : 4.2
     this.visualBlend += (wantBlend - this.visualBlend) * Math.min(1, dt * blendRate)
     if (this.visualBlend < 0.002) {
       this.visualBlend = 0
-      return
+      return false
     }
 
-    const spring = 1 - Math.exp(-11.5 * dt)
+    if (this.mode === 'volume') {
+      this.stepParametricVolume(dt, bass, cameraBasis, outPos, outCol, outMeta)
+      return false
+    }
+
+    const spring = 1 - Math.exp(-12.5 * dt)
     const t = this.elapsed
-    const boostPulse = this.mode === 'volume' && this.volumePercent > 100 ? 1.18 + bass * 0.25 : 1.0
+    const b = cameraBasis
 
     for (let i = 0; i < this.glyphCount; i++) {
       const i3 = i * 3
       const i2 = i * 2
-      const tx = this.targetPos[i3]
-      const ty = this.targetPos[i3 + 1]
-      const tz = this.targetPos[i3 + 2] + Math.sin(t * 4.5 + i * 0.05) * 0.03
+      const lx = this.targetPos[i3]
+      const ly = this.targetPos[i3 + 1]
+      const lz = 0.35 + this.targetPos[i3 + 2] + Math.sin(t * 4.5 + i * 0.05) * 0.025
+
+      const tx = lx * b.rx + ly * b.ux + lz * b.fx
+      const ty = lx * b.ry + ly * b.uy + lz * b.fy
+      const tz = lx * b.rz + ly * b.uz + lz * b.fz
 
       this.curPos[i3] += (tx - this.curPos[i3]) * spring
       this.curPos[i3 + 1] += (ty - this.curPos[i3 + 1]) * spring
@@ -418,44 +868,20 @@ export class ParticleHologramEngine {
       outPos[i3] = this.curPos[i3]
       outPos[i3 + 1] = this.curPos[i3 + 1]
       outPos[i3 + 2] = this.curPos[i3 + 2]
-      outCol[i3] = this.targetColor[i3] * boostPulse
-      outCol[i3 + 1] = this.targetColor[i3 + 1] * boostPulse
-      outCol[i3 + 2] = this.targetColor[i3 + 2] * boostPulse
+      outCol[i3] = this.targetColor[i3]
+      outCol[i3 + 1] = this.targetColor[i3 + 1]
+      outCol[i3 + 2] = this.targetColor[i3 + 2]
       outMeta[i2] = 0.94
       outMeta[i2 + 1] = 0.96
     }
 
-    // Subtle luminous framing ring for remaining particles
+    // Remaining particles stay cleanly inside Sera's rimless living nebula (ZERO artificial rings!)
     for (let i = this.glyphCount; i < PARTICLE_COUNT; i++) {
-      const i3 = i * 3
       const i2 = i * 2
-      const ang = this.haloAngle[i] + t * (this.mode === 'download' ? 0.95 : 0.24)
-      const rad = this.haloRadius[i] * (1.28 + bass * 0.16)
-      const tx = Math.cos(ang) * rad * 1.4
-      const ty = Math.sin(ang) * rad * 0.85
-      const tz = this.haloZ[i]
-
-      this.curPos[i3] += (tx - this.curPos[i3]) * Math.min(1, dt * 5)
-      this.curPos[i3 + 1] += (ty - this.curPos[i3 + 1]) * Math.min(1, dt * 5)
-      this.curPos[i3 + 2] += (tz - this.curPos[i3 + 2]) * Math.min(1, dt * 5)
-
-      outPos[i3] = this.curPos[i3]
-      outPos[i3 + 1] = this.curPos[i3 + 1]
-      outPos[i3 + 2] = this.curPos[i3 + 2]
-
-      if (this.mode === 'leaderboard') {
-        outCol[i3] = 0.85
-        outCol[i3 + 1] = 0.72
-        outCol[i3 + 2] = 0.35
-      } else {
-        const p = ang * 0.7 + t * 0.9
-        outCol[i3] = 0.45 + 0.45 * Math.cos(p)
-        outCol[i3 + 1] = 0.52 + 0.42 * Math.cos(p + 2.094)
-        outCol[i3 + 2] = 0.65 + 0.42 * Math.cos(p + 4.188)
-      }
-      outMeta[i2] = 0.42
-      outMeta[i2 + 1] = 0.34
+      outMeta[i2] = 1.0
+      outMeta[i2 + 1] = -1.0
     }
+    return false
   }
 }
 

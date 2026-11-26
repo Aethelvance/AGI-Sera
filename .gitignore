@@ -57,7 +57,8 @@ Thumbs.db
 .agents/skills/
 skills-lock.json
 
-# Local AI / TTS / Vision model weights, runtime data & worker binaries
+# Local AI / TTS / Vision model weights, runtime data, music libraries & worker binaries
+# (Covers backend/data/music/sera_downloads/, backend/data/music/spotify_catalog/, lyrics & vibes cache)
 backend/models/
 backend/bin/
 backend/data/

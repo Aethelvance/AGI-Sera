@@ -129,6 +129,7 @@ export class SwarmGameEngine implements SwarmMiniGame {
   private elapsed = 0
   private phaseTimer = 0
   private spawnTimer = 0.65
+  private difficultyBoost = 0
   private invulnerableTimer = 0
   private screenShake = 0
   private rngState = 1337
@@ -286,7 +287,13 @@ export class SwarmGameEngine implements SwarmMiniGame {
     }
   }
 
-  start(playerName: string, currentTopScore = 0, seedPositions?: Float32Array): void {
+  start(
+    playerName: string,
+    currentTopScore = 0,
+    seedPositions?: Float32Array,
+    difficultyBoost = 0,
+  ): void {
+    this.difficultyBoost = Math.max(0, Math.min(1, difficultyBoost))
     this.phase = 'playing'
     this.playerName = playerName.trim() || 'Piloto'
     this.topScore = Math.max(0, currentTopScore)
@@ -475,7 +482,8 @@ export class SwarmGameEngine implements SwarmMiniGame {
     this.spawnTimer -= dt
     if (this.spawnTimer <= 0) {
       this.spawnEnemy()
-      const baseInterval = Math.max(0.38, 1.32 - (this.wave - 1) * 0.13)
+      const baseInterval =
+        Math.max(0.36, 1.32 - (this.wave - 1) * 0.13) * (1 - this.difficultyBoost * 0.18)
       this.spawnTimer = baseInterval * (0.8 + this.nextRand() * 0.4)
     }
 

@@ -86,6 +86,7 @@ export class NeonPongEngine implements SwarmMiniGame {
   private seraHitFlash = 0
   private seraErrorOffset = 0
   private seraErrorTimer = 0
+  private difficultyBoost = 0
 
   private ballX = 0
   private ballY = 0
@@ -159,10 +160,16 @@ export class NeonPongEngine implements SwarmMiniGame {
     }
   }
 
-  start(playerName: string, currentTopScore = 0, seedPositions?: Float32Array): void {
+  start(
+    playerName: string,
+    currentTopScore = 0,
+    seedPositions?: Float32Array,
+    difficultyBoost = 0,
+  ): void {
     this.phase = 'playing'
     this.playerName = playerName.trim() || 'Piloto'
     this.topScore = Math.max(0, currentTopScore)
+    this.difficultyBoost = clamp(difficultyBoost, 0, 1)
     this.score = 0
     this.level = 1
     this.lives = MAX_SHIELDS
@@ -333,14 +340,16 @@ export class NeonPongEngine implements SwarmMiniGame {
     }
     this.playerY += (this.playerTargetY - this.playerY) * (1 - Math.exp(-16 * dt))
 
-    // 2. Sera AI Paddle on the right: reactive, lifelike, and beatable with sharp angles
+    // 2. Sera AI Paddle on the right: reactive, lifelike, and scales up when Sera's competitive pique rises!
     this.seraErrorTimer -= dt
     if (this.seraErrorTimer <= 0) {
       this.seraErrorTimer = 0.55 + this.nextRand() * 0.55
-      this.seraErrorOffset = (this.nextRand() - 0.5) * (0.52 / (1 + (this.level - 1) * 0.12))
+      const errorSpread = (0.52 * (1 - this.difficultyBoost * 0.42)) / (1 + (this.level - 1) * 0.12)
+      this.seraErrorOffset = (this.nextRand() - 0.5) * errorSpread
     }
     const desiredSeraY = this.ballVx > 0 ? this.ballY + this.seraErrorOffset : this.ballY * 0.35
-    const seraMaxSpeed = 2.95 + Math.min(2.6, (this.level - 1) * 0.36)
+    const seraMaxSpeed =
+      (2.95 + Math.min(2.6, (this.level - 1) * 0.36)) * (1 + this.difficultyBoost * 0.24)
     const diff = clamp(desiredSeraY, -maxPaddleY, maxPaddleY) - this.seraY
     this.seraY += clamp(diff, -seraMaxSpeed * dt, seraMaxSpeed * dt)
 

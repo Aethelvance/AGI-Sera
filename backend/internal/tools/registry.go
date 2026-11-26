@@ -10,6 +10,7 @@ import (
 	lbapp "agi-sera/backend/internal/leaderboard/application"
 	lbdomain "agi-sera/backend/internal/leaderboard/domain"
 	musicapp "agi-sera/backend/internal/music/application"
+	musicdomain "agi-sera/backend/internal/music/domain"
 )
 
 const (
@@ -17,6 +18,7 @@ const (
 	ToolStopSwarmGame  = "stop_swarm_game"
 	ToolGetLeaderboard = "get_leaderboard"
 	ToolPlayMusic      = "play_music"
+	ToolCurateDJSet    = "curate_dj_set"
 	ToolControlMusic   = "control_music"
 	ToolListMusic      = "list_music"
 	ToolControlCamera  = "control_camera"
@@ -105,6 +107,54 @@ func (r *Registry) Definitions() []convdomain.ToolDefinition {
 			},
 		},
 		{
+			Name:        ToolCurateDJSet,
+			Description: "Arma y reproduce al instante una lista coherente de entre 5 y 20 canciones locales con Karaoke 3D (evaluadas por JEV leyendo sus letras reales) que encajen con una vibra, género, emoción o situación libre (ej. 'corazón roto', 'perreo', 'manejar de noche', 'pop dance', 'rock en español', 'electrónica', 'chill'). Tú decides cuántas canciones incluir en set_size (5 para tanda ágil, 10–20 para playlist más larga) y opcionalmente con qué artista abrir en lead_artist.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mood_label": map[string]any{
+						"type":        "string",
+						"description": "Nombre corto y natural de la vibra o estado de ánimo (ej. 'Corazón roto', 'Perreo nocturno', 'Pop club', 'Electrónica', 'Chill').",
+					},
+					"vibe": map[string]any{
+						"type":        "string",
+						"description": "Macro-vibra opcional si encaja con una de estas: 'urbano_perreo', 'pop_dance', 'indie_etereo', 'rock_espanol', 'electronica_edm', 'chill_melancolico', 'nostalgia_clasicos', 'epico_anime'. Déjalo vacío para pedidos emocionales abiertos.",
+					},
+					"keywords": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "4 a 6 etiquetas semánticas en español que traduzcan lo pedido (ej. para 'corazón roto': ['corazon roto', 'despecho', 'triste', 'desamor', 'melancolico', 'balada']).",
+					},
+					"set_size": map[string]any{
+						"type":        "integer",
+						"description": "Cantidad de canciones que quieres poner en la lista (entre 5 y 20). Elige 5-6 para una tanda ágil de DJ, o 10, 15 hasta 20 si piden una lista/sesión más larga.",
+					},
+					"lead_artist": map[string]any{
+						"type":        "string",
+						"description": "Artista opcional para abrir la canción #1 de la lista (ej. 'De La Rose', 'Bad Bunny', 'Karol G') si el usuario lo pidió o quieres arrancar fuerte con alguien específico.",
+					},
+					"energy_min": map[string]any{
+						"type":        "integer",
+						"description": "Energía mínima deseada (1 muy suave a 5 explosiva). Opcional.",
+					},
+					"energy_max": map[string]any{
+						"type":        "integer",
+						"description": "Energía máxima deseada (1 muy suave a 5 explosiva). Opcional.",
+					},
+					"language": map[string]any{
+						"type":        "string",
+						"enum":        []string{"", "es", "en"},
+						"description": "Idioma preferido solo si el usuario lo pidió explícitamente ('es' o 'en'). Si no, déjalo vacío.",
+					},
+					"exclude_vibe": map[string]any{
+						"type":        "string",
+						"description": "Macro-vibra a evitar cuando el usuario quiere cambiar de vibra actual.",
+					},
+				},
+				"required": []string{"mood_label", "keywords"},
+			},
+		},
+		{
 			Name:        ToolControlMusic,
 			Description: "Controla el reproductor de música de Sera (pausar, reanudar, siguiente canción, anterior, detener, subir o bajar volumen, entrar o salir de Modo Fiesta/Karaoke, o marcar/desmarcar la pista actual como pista base).",
 			Parameters: map[string]any{
@@ -164,6 +214,8 @@ func (r *Registry) Execute(ctx context.Context, call convdomain.ToolCall) (convd
 		return r.execGetLeaderboard(ctx, call)
 	case ToolPlayMusic:
 		return r.execPlayMusic(ctx, call)
+	case ToolCurateDJSet:
+		return r.execCurateDJSet(ctx, call)
 	case ToolControlMusic:
 		return r.execControlMusic(ctx, call)
 	case ToolListMusic:
@@ -339,7 +391,13 @@ func (r *Registry) execPlayMusic(ctx context.Context, call convdomain.ToolCall) 
 		}, nil
 	}
 
-	res, err := r.music.RequestPlay(ctx, query, args.MusicMode, false, args.ByArtist)
+	var res musicapp.PlayRequestResult
+	var err error
+	if convdomain.IsLocalOnlyMusic(ctx) {
+		res, err = r.music.RequestLocalOnlyPlay(ctx, query, true, args.ByArtist)
+	} else {
+		res, err = r.music.RequestPlay(ctx, query, args.MusicMode, false, args.ByArtist)
+	}
 	if err != nil {
 		return convdomain.ToolExecutionResult{
 			ToolCallID: call.ID,
@@ -395,6 +453,120 @@ func (r *Registry) execPlayMusic(ctx context.Context, call convdomain.ToolCall) 
 				"job":         res.Job,
 				"musicMode":   res.MusicMode,
 				"artistLabel": res.ArtistLabel,
+			},
+		},
+	}, nil
+}
+
+func (r *Registry) execCurateDJSet(ctx context.Context, call convdomain.ToolCall) (convdomain.ToolExecutionResult, error) {
+	if r.music == nil {
+		return convdomain.ToolExecutionResult{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			OutputJSON: `{"ok":false,"error":"el módulo de música no está disponible"}`,
+		}, nil
+	}
+	var args struct {
+		MoodLabel   string   `json:"mood_label"`
+		Vibe        string   `json:"vibe"`
+		Keywords    []string `json:"keywords"`
+		SetSize     int      `json:"set_size"`
+		LeadArtist  string   `json:"lead_artist"`
+		EnergyMin   int      `json:"energy_min"`
+		EnergyMax   int      `json:"energy_max"`
+		Language    string   `json:"language"`
+		ExcludeVibe string   `json:"exclude_vibe"`
+	}
+	if strings.TrimSpace(call.ArgumentsJSON) != "" {
+		_ = json.Unmarshal([]byte(call.ArgumentsJSON), &args)
+	}
+	setSize := args.SetSize
+	if setSize <= 0 {
+		setSize = 8
+		if convdomain.IsLocalOnlyMusic(ctx) {
+			setSize = 5
+		}
+	}
+	if setSize < 4 {
+		setSize = 4
+	}
+	if setSize > 20 {
+		setSize = 20
+	}
+
+	res, avgScore, err := r.music.CurateDJSet(ctx, musicdomain.MoodCurateCriteria{
+		Vibe:        args.Vibe,
+		MoodLabel:   args.MoodLabel,
+		Keywords:    args.Keywords,
+		LeadArtist:  args.LeadArtist,
+		EnergyMin:   args.EnergyMin,
+		EnergyMax:   args.EnergyMax,
+		Language:    args.Language,
+		ExcludeVibe: args.ExcludeVibe,
+		Limit:       setSize,
+	})
+	if err != nil {
+		return convdomain.ToolExecutionResult{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			OutputJSON: fmt.Sprintf(`{"ok":false,"error":%q}`, err.Error()),
+		}, nil
+	}
+	if res.ImmediateTrack == nil || len(res.Queue) == 0 {
+		if convdomain.IsLocalOnlyMusic(ctx) {
+			// In autonomous DJ mode, fall back cleanly to a fresh local karaoke track
+			fallbackRes, fbErr := r.music.RequestLocalOnlyPlay(ctx, args.MoodLabel, true, false)
+			if fbErr == nil && fallbackRes.ImmediateTrack != nil {
+				res = fallbackRes
+			}
+		} else {
+			return convdomain.ToolExecutionResult{
+				ToolCallID: call.ID,
+				Name:       call.Name,
+				OutputJSON: `{"ok":false,"matches":0,"message":"No encontré suficientes canciones locales con ese mood tan específico. Puedes llamar a play_music para buscar en YouTube o proponer una vibra cercana de la biblioteca."}`,
+			}, nil
+		}
+	}
+	if res.ImmediateTrack == nil {
+		return convdomain.ToolExecutionResult{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			OutputJSON: `{"ok":false,"matches":0}`,
+		}, nil
+	}
+
+	titles := make([]string, 0, len(res.Queue))
+	for _, tr := range res.Queue {
+		if tr.Artist != "" {
+			titles = append(titles, fmt.Sprintf("%s (%s)", tr.Title, tr.Artist))
+		} else {
+			titles = append(titles, tr.Title)
+		}
+	}
+
+	output, _ := json.Marshal(map[string]any{
+		"ok":        true,
+		"vibeKey":   res.VibeKey,
+		"vibeLabel": res.VibeLabel,
+		"matches":   len(res.Queue),
+		"score":     avgScore,
+		"first":     res.ImmediateTrack,
+		"setTracks": titles,
+	})
+
+	return convdomain.ToolExecutionResult{
+		ToolCallID: call.ID,
+		Name:       call.Name,
+		OutputJSON: string(output),
+		ClientAction: &convdomain.ClientAction{
+			Type: "music_play",
+			Payload: map[string]any{
+				"track":     res.ImmediateTrack,
+				"queue":     res.Queue,
+				"vibeKey":   res.VibeKey,
+				"vibeLabel": res.VibeLabel,
+				"isDjSet":   true,
+				"musicMode": true,
 			},
 		},
 	}, nil

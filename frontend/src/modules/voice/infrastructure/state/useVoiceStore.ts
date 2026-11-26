@@ -8,8 +8,13 @@ const micAdapter = new BrowserPcmMicAdapter()
 const wsAdapter = new VoiceWebSocketAdapter()
 
 let avatarUnsubscribe: (() => void) | null = null
+let djBoothTranscriptHandler: ((transcript: string) => boolean) | null = null
 
-function readAssistantVoiceContext() {
+export function registerDjBoothTranscriptHandler(handler: (transcript: string) => boolean): void {
+  djBoothTranscriptHandler = handler
+}
+
+function readAssistantVoiceContext(directBooth: boolean) {
   const avatar = useAvatarStore.getState()
   const speaking = avatar.stream.status === 'playing' || avatar.mode === 'speaking'
   const currentUtterance = avatar.stream.currentSentence ?? avatar.previewSubtitle ?? ''
@@ -18,6 +23,7 @@ function readAssistantVoiceContext() {
     speaking,
     currentUtterance,
     lastMessage: lastAssistant,
+    directBooth,
   }
 }
 
@@ -30,7 +36,10 @@ interface VoiceStoreState {
   lastVerdict: TurnVerdictEvent | null
   errorMessage: string | null
   musicModePaused: boolean
+  directBoothMode: boolean
+  boothInputMuted: boolean
   setMusicModePaused: (paused: boolean) => void
+  setDirectBoothState: (directBooth: boolean, inputMuted: boolean) => void
   toggleMic: () => Promise<void>
   startMic: () => Promise<void>
   stopMic: () => void
@@ -45,13 +54,30 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
   lastVerdict: null,
   errorMessage: null,
   musicModePaused: false,
+  directBoothMode: false,
+  boothInputMuted: false,
 
   setMusicModePaused: (paused) => {
     set({ musicModePaused: paused })
     if (paused && (get().micStatus === 'active' || get().micStatus === 'requesting')) {
-      // Release hardware microphone cleanly so Music Mode's noiseSuppression=false clap detector owns it
+      // Release hardware microphone cleanly when entering pure Music Mode
       get().stopMic()
     }
+  },
+
+  setDirectBoothState: (directBooth, inputMuted) => {
+    const prev = get()
+    set({
+      directBoothMode: directBooth,
+      boothInputMuted: inputMuted,
+      ...(directBooth && !prev.directBoothMode
+        ? { liveTranscript: '', isHearingSpeech: false, waitingMore: false }
+        : {}),
+    })
+    if (directBooth && !prev.directBoothMode) {
+      wsAdapter.clearUtterance()
+    }
+    wsAdapter.sendAssistantState(readAssistantVoiceContext(directBooth))
   },
 
   startMic: async () => {
@@ -74,21 +100,27 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
       wsAdapter.connect({
         onOpen: () => {
           set({ wsConnected: true, errorMessage: null })
-          wsAdapter.sendAssistantState(readAssistantVoiceContext())
+          wsAdapter.sendAssistantState(readAssistantVoiceContext(get().directBoothMode))
         },
         onClose: () => {
           set({ wsConnected: false, isHearingSpeech: false })
         },
         onSpeechStart: () => {
+          if (get().boothInputMuted) return
           const av = useAvatarStore.getState()
           const seraSpeaking = av.mode === 'speaking' || av.stream.status === 'playing'
-          if (seraSpeaking) return
+          if (seraSpeaking && !get().directBoothMode) return
           set({ isHearingSpeech: true, waitingMore: false })
         },
         onPartial: (text) => {
+          if (get().boothInputMuted) return
           set({ liveTranscript: text, isHearingSpeech: true })
         },
         onVerdict: (verdict) => {
+          if (get().boothInputMuted) {
+            set({ isHearingSpeech: false, liveTranscript: '', waitingMore: false })
+            return
+          }
           if (verdict.action === 'ignore' && verdict.reason === 'assistant_echo_overlap') {
             // Silently swallow filtered speaker echo without flashing UI or replacing the chip
             set({ isHearingSpeech: false, liveTranscript: '', waitingMore: false })
@@ -114,6 +146,14 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
           set({ liveTranscript: '', waitingMore: false })
           if (!prompt) return
 
+          // If Modo Fiesta DJ Booth (🤘 + ✋) is listening, claim the transcript & auto-close mic immediately!
+          if (djBoothTranscriptHandler && djBoothTranscriptHandler(prompt)) {
+            set({ directBoothMode: false, boothInputMuted: false })
+            get().stopMic()
+            set({ musicModePaused: true })
+            return
+          }
+
           const avatar = useAvatarStore.getState()
           if (verdict.action === 'interrupt_and_respond') {
             // JEV confirmed coherent directed barge-in -> cut Sera cleanly and answer new prompt
@@ -133,6 +173,7 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
 
       await micAdapter.start(
         (pcm16Buffer) => {
+          if (get().boothInputMuted) return
           wsAdapter.sendAudioFrame(pcm16Buffer)
         },
         () => {
@@ -140,12 +181,12 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
         },
       )
 
-      // Keep Go + JEV synchronized with Sera's speaking state & current sentence for echo/barge-in gating
+      // Keep Go + JEV synchronized with Sera's speaking state & direct DJ Booth flag
       if (!avatarUnsubscribe) {
         let prevKey = ''
         avatarUnsubscribe = useAvatarStore.subscribe(() => {
-          const ctx = readAssistantVoiceContext()
-          const key = `${ctx.speaking}|${ctx.currentUtterance}|${ctx.lastMessage}`
+          const ctx = readAssistantVoiceContext(get().directBoothMode)
+          const key = `${ctx.speaking}|${ctx.directBooth}|${ctx.currentUtterance}|${ctx.lastMessage}`
           if (key !== prevKey) {
             prevKey = key
             wsAdapter.sendAssistantState(ctx)
@@ -153,7 +194,7 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
         })
       }
 
-      wsAdapter.sendAssistantState(readAssistantVoiceContext())
+      wsAdapter.sendAssistantState(readAssistantVoiceContext(get().directBoothMode))
       set({ micStatus: 'active', errorMessage: null })
     } catch (err) {
       wsAdapter.disconnect()
@@ -188,6 +229,8 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
       waitingMore: false,
       liveTranscript: '',
       errorMessage: null,
+      directBoothMode: false,
+      boothInputMuted: false,
     })
   },
 

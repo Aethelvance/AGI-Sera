@@ -5,7 +5,9 @@ import type {
   ConversationStreamHandlers,
   GameOverPayload,
   LiveGameContext,
+  ProactiveContextExtras,
   ProactiveTrigger,
+  SessionMoodSnapshot,
 } from '../../domain/ConversationPort'
 
 interface RawStreamEvent {
@@ -20,6 +22,7 @@ interface RawStreamEvent {
   voiceId?: string
   fullText?: string
   action?: ClientActionEvent
+  mood?: SessionMoodSnapshot
   error?: string
 }
 
@@ -48,7 +51,7 @@ export class SseConversationAdapter implements ConversationPort {
     gameResult?: GameOverPayload,
     gameState?: LiveGameContext,
     knownPlayerName?: string,
-    lyricsReadyTitle?: string,
+    extras?: ProactiveContextExtras,
   ): Promise<void> {
     const response = await fetch(this.askEndpoint, {
       method: 'POST',
@@ -63,7 +66,10 @@ export class SseConversationAdapter implements ConversationPort {
         ...(gameResult ? { gameResult } : {}),
         ...(gameState ? { gameState } : {}),
         ...(knownPlayerName ? { knownPlayerName } : {}),
-        ...(lyricsReadyTitle ? { lyricsReadyTitle } : {}),
+        ...(extras?.lyricsReadyTitle ? { lyricsReadyTitle: extras.lyricsReadyTitle } : {}),
+        ...(extras?.gameCallout ? { gameCallout: extras.gameCallout } : {}),
+        ...(extras?.djContext ? { djContext: extras.djContext } : {}),
+        ...(extras?.facialExpression ? { facialExpression: extras.facialExpression } : {}),
       }),
       signal,
     })
@@ -149,7 +155,7 @@ export class SseConversationAdapter implements ConversationPort {
         }
         break
       case 'done':
-        handlers.onDone?.(event.fullText ?? '')
+        handlers.onDone?.(event.fullText ?? '', event.mood)
         break
       case 'error':
         handlers.onError?.(event.error ?? 'Error en el flujo de conversación.')

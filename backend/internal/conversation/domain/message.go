@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const MaxPromptRunes = 2000
+const MaxPromptRunes = 4000
 
 type Role string
 
@@ -69,17 +69,18 @@ const (
 )
 
 type StreamEvent struct {
-	Type            StreamEventType `json:"type"`
-	Index           int             `json:"index,omitempty"`
-	ChunkIndex      int             `json:"chunkIndex,omitempty"`
-	IsSentenceStart bool            `json:"isSentenceStart,omitempty"`
-	IsSentenceEnd   bool            `json:"isSentenceEnd,omitempty"`
-	Text            string          `json:"text,omitempty"`
-	AudioBase64     string          `json:"audioBase64,omitempty"`
-	MimeType        string          `json:"mimeType,omitempty"`
-	SynthMs         float64         `json:"synthMs,omitempty"`
-	VoiceID         string          `json:"voiceId,omitempty"`
-	FullText        string          `json:"fullText,omitempty"`
-	Action          *ClientAction   `json:"action,omitempty"`
-	Error           string          `json:"error,omitempty"`
+	Type            StreamEventType      `json:"type"`
+	Index           int                  `json:"index,omitempty"`
+	ChunkIndex      int                  `json:"chunkIndex,omitempty"`
+	IsSentenceStart bool                 `json:"isSentenceStart,omitempty"`
+	IsSentenceEnd   bool                 `json:"isSentenceEnd,omitempty"`
+	Text            string               `json:"text,omitempty"`
+	AudioBase64     string               `json:"audioBase64,omitempty"`
+	MimeType        string               `json:"mimeType,omitempty"`
+	SynthMs         float64              `json:"synthMs,omitempty"`
+	VoiceID         string               `json:"voiceId,omitempty"`
+	FullText        string               `json:"fullText,omitempty"`
+	Action          *ClientAction        `json:"action,omitempty"`
+	Mood            *SessionMoodSnapshot `json:"mood,omitempty"`
+	Error           string               `json:"error,omitempty"`
 }

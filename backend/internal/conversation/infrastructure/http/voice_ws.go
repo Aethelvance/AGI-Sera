@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"agi-sera/backend/internal/conversation/domain"
 	turnapp "agi-sera/backend/internal/turngate/application"
 	turndomain "agi-sera/backend/internal/turngate/domain"
 	"github.com/coder/websocket"
@@ -19,14 +20,16 @@ type browserControlMsg struct {
 	Speaking         bool   `json:"speaking"`
 	CurrentUtterance string `json:"currentUtterance"`
 	LastMessage      string `json:"lastMessage"`
+	DirectBooth      bool   `json:"directBooth"`
 }
 
 type sttIncomingMsg struct {
-	Type         string `json:"type"`
-	Text         string `json:"text"`
-	SpeechMs     int    `json:"speechMs"`
-	SilenceMs    int    `json:"silenceMs"`
-	ForcedCommit bool   `json:"forcedCommit"`
+	Type         string               `json:"type"`
+	Text         string               `json:"text"`
+	SpeechMs     int                  `json:"speechMs"`
+	SilenceMs    int                  `json:"silenceMs"`
+	ForcedCommit bool                 `json:"forcedCommit"`
+	Prosody      *domain.VocalProsody `json:"prosody,omitempty"`
 }
 
 type voiceSessionState struct {
@@ -36,15 +39,17 @@ type voiceSessionState struct {
 	recentUtterances          []string
 	lastAssistantMessage      string
 	lastStoppedAt             time.Time
+	directBooth               bool
 }
 
-func (s *voiceSessionState) update(speaking bool, currentUtterance, lastMsg string) {
+func (s *voiceSessionState) update(speaking bool, currentUtterance, lastMsg string, directBooth bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.assistantIsSpeaking && !speaking {
 		s.lastStoppedAt = time.Now()
 	}
 	s.assistantIsSpeaking = speaking
+	s.directBooth = directBooth
 	trimmed := strings.TrimSpace(currentUtterance)
 	s.assistantCurrentUtterance = trimmed
 	if trimmed != "" {
@@ -60,7 +65,7 @@ func (s *voiceSessionState) update(speaking bool, currentUtterance, lastMsg stri
 	}
 }
 
-func (s *voiceSessionState) snapshot() (bool, string, string, bool) {
+func (s *voiceSessionState) snapshot() (bool, string, string, bool, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	recentWindow := strings.Join(s.recentUtterances, " ")
@@ -68,7 +73,7 @@ func (s *voiceSessionState) snapshot() (bool, string, string, bool) {
 		recentWindow = s.assistantCurrentUtterance
 	}
 	recentlyStopped := !s.assistantIsSpeaking && !s.lastStoppedAt.IsZero() && time.Since(s.lastStoppedAt) <= 1500*time.Millisecond
-	return s.assistantIsSpeaking, recentWindow, s.lastAssistantMessage, recentlyStopped
+	return s.assistantIsSpeaking, recentWindow, s.lastAssistantMessage, recentlyStopped, s.directBooth
 }
 
 func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +152,7 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 			}
 			switch ctrl.Type {
 			case "assistant_state":
-				session.update(ctrl.Speaking, ctrl.CurrentUtterance, ctrl.LastMessage)
+				session.update(ctrl.Speaking, ctrl.CurrentUtterance, ctrl.LastMessage, ctrl.DirectBooth)
 			case "clear":
 				_ = sendControlToSTT(map[string]any{"type": "clear"})
 			}
@@ -173,8 +178,8 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 		case "speech_start":
 			// While Sera is speaking (or in reverb tail), keep listening in backend for true barge-in
 			// but don't flash "Tú: Escuchando…" on screen from speaker bleed until non-echo words arrive.
-			speaking, _, _, recentlyStopped := session.snapshot()
-			if !speaking && !recentlyStopped {
+			speaking, _, _, recentlyStopped, directBooth := session.snapshot()
+			if directBooth || (!speaking && !recentlyStopped) {
 				_ = sendToBrowser(map[string]any{"type": "speech_start"})
 			}
 
@@ -183,13 +188,13 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 			if trimmed == "" {
 				continue
 			}
-			speaking, recentUtterances, lastMsg, recentlyStopped := session.snapshot()
+			speaking, recentUtterances, lastMsg, recentlyStopped, directBooth := session.snapshot()
 			if speaking || recentlyStopped {
 				if turnapp.IsLikelyAssistantEcho(trimmed, recentUtterances, lastMsg) {
 					continue
 				}
-				// Ignore stray 1-word bleed fragments unless it's a real stop/wake word ("Sera", "Para")
-				if len(strings.Fields(trimmed)) < 2 && !turnapp.IsExplicitBargeInWord(trimmed) {
+				// Ignore stray 1-word bleed fragments unless directBooth is open or it's an explicit barge-in word
+				if !directBooth && len(strings.Fields(trimmed)) < 2 && !turnapp.IsExplicitBargeInWord(trimmed) {
 					continue
 				}
 			}
@@ -211,40 +216,71 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			speaking, recentUtterances, lastMsg, recentlyStopped := session.snapshot()
-			var lookingAtCamera *bool
-			if h.visionUseCase != nil {
-				vCtx, vCancel := context.WithTimeout(ctx, 70*time.Millisecond)
-				if vState, vErr := h.visionUseCase.Snapshot(vCtx); vErr == nil && vState.PersonPresent {
-					looking := vState.Gaze.LookingAtCamera
-					lookingAtCamera = &looking
-				}
-				vCancel()
-			}
-
+			speaking, recentUtterances, lastMsg, recentlyStopped, directBooth := session.snapshot()
 			var decision turndomain.TurnDecision
-			if h.turnGate != nil {
-				evalCtx, evalCancel := context.WithTimeout(ctx, 3800*time.Millisecond)
-				decision = h.turnGate.Execute(evalCtx, turndomain.TurnContext{
-					Transcript:                text,
-					AssistantIsSpeaking:       speaking,
-					AssistantRecentlySpoke:    recentlyStopped,
-					AssistantCurrentUtterance: recentUtterances,
-					LastAssistantMessage:      lastMsg,
-					UserLookingAtCamera:       lookingAtCamera,
-					IsPartial:                 false,
-					ForcedCommit:              ev.ForcedCommit,
-					SilenceMs:                 ev.SilenceMs,
-					SpeechDurationMs:          ev.SpeechMs,
-				})
-				evalCancel()
+			if directBooth {
+				// User explicitly summoned Sera DJ Booth (🤘 + ✋) and is speaking directly to her:
+				// bypass JEV ambient gate so even short artist/song/vibe requests ("Nightcore oye niña",
+				// "De La Rose", "perreo") route straight to Sera with 0ms JEV overhead!
+				if (speaking || recentlyStopped) && turnapp.IsLikelyAssistantEcho(text, recentUtterances, lastMsg) {
+					decision = turndomain.TurnDecision{
+						Action:     turndomain.ActionIgnore,
+						Transcript: text,
+						Reason:     "assistant_echo_overlap",
+						Confidence: 0.99,
+						Judgment: turndomain.TurnJudgment{
+							Source: "direct_booth_echo_guard",
+						},
+					}
+				} else {
+					decision = turndomain.TurnDecision{
+						Action:     turndomain.ActionRespond,
+						Transcript: text,
+						Reason:     "dj_booth_direct",
+						Confidence: 1.0,
+						Judgment: turndomain.TurnJudgment{
+							IsCoherentSpeech:      1.0,
+							IsDirectedToAssistant: 1.0,
+							IsCompleteTurn:        1.0,
+							Source:                "direct_booth",
+							LatencyMs:             0,
+						},
+					}
+				}
 			} else {
-				decision = turnapp.NewEvaluateTurnUseCase(nil).Execute(ctx, turndomain.TurnContext{
-					Transcript:                text,
-					AssistantIsSpeaking:       speaking,
-					AssistantRecentlySpoke:    recentlyStopped,
-					AssistantCurrentUtterance: recentUtterances,
-				})
+				var lookingAtCamera *bool
+				if h.visionUseCase != nil {
+					vCtx, vCancel := context.WithTimeout(ctx, 70*time.Millisecond)
+					if vState, vErr := h.visionUseCase.Snapshot(vCtx); vErr == nil && vState.PersonPresent {
+						looking := vState.Gaze.LookingAtCamera
+						lookingAtCamera = &looking
+					}
+					vCancel()
+				}
+
+				if h.turnGate != nil {
+					evalCtx, evalCancel := context.WithTimeout(ctx, 3800*time.Millisecond)
+					decision = h.turnGate.Execute(evalCtx, turndomain.TurnContext{
+						Transcript:                text,
+						AssistantIsSpeaking:       speaking,
+						AssistantRecentlySpoke:    recentlyStopped,
+						AssistantCurrentUtterance: recentUtterances,
+						LastAssistantMessage:      lastMsg,
+						UserLookingAtCamera:       lookingAtCamera,
+						IsPartial:                 false,
+						ForcedCommit:              ev.ForcedCommit,
+						SilenceMs:                 ev.SilenceMs,
+						SpeechDurationMs:          ev.SpeechMs,
+					})
+					evalCancel()
+				} else {
+					decision = turnapp.NewEvaluateTurnUseCase(nil).Execute(ctx, turndomain.TurnContext{
+						Transcript:                text,
+						AssistantIsSpeaking:       speaking,
+						AssistantRecentlySpoke:    recentlyStopped,
+						AssistantCurrentUtterance: recentUtterances,
+					})
+				}
 			}
 
 			log.Printf(
@@ -267,14 +303,22 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 
-			_ = sendToBrowser(map[string]any{
+			if ev.Prosody != nil && ev.Prosody.Confidence > 0 {
+				h.recordProsody(ev.Prosody)
+			}
+
+			verdictMsg := map[string]any{
 				"type":       "verdict",
 				"action":     decision.Action,
 				"transcript": decision.Transcript,
 				"reason":     decision.Reason,
 				"confidence": decision.Confidence,
 				"judgment":   decision.Judgment,
-			})
+			}
+			if ev.Prosody != nil && ev.Prosody.Confidence > 0 {
+				verdictMsg["prosody"] = ev.Prosody
+			}
+			_ = sendToBrowser(verdictMsg)
 		}
 	}
 }

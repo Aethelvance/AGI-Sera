@@ -5,7 +5,9 @@ import type {
   ConversationPort,
   GameOverPayload,
   LiveGameContext,
+  ProactiveContextExtras,
   ProactiveTrigger,
+  SessionMoodSnapshot,
 } from '../domain/ConversationPort'
 import type { VoiceSignal } from '../domain/VoiceSignal'
 
@@ -13,7 +15,7 @@ export interface AskSeraCallbacks {
   onThinking: () => void
   onAction?: (action: ClientActionEvent) => void
   onSentencePreview: (text: string) => void
-  onComplete: (fullText: string) => void
+  onComplete: (fullText: string, mood?: SessionMoodSnapshot) => void
   onError: (message: string) => void
 }
 
@@ -36,7 +38,7 @@ export class AskSeraUseCase {
     gameResult?: GameOverPayload,
     gameState?: LiveGameContext,
     knownPlayerName?: string,
-    lyricsReadyTitle?: string,
+    extras?: ProactiveContextExtras,
   ): Promise<void> {
     const prompt = rawPrompt.trim()
     if (!prompt && !proactiveTrigger) {
@@ -69,7 +71,7 @@ export class AskSeraUseCase {
             sentenceGapMs: gapMs,
           })
         },
-        onDone: (fullText) => callbacks.onComplete(fullText),
+        onDone: (fullText, mood) => callbacks.onComplete(fullText, mood),
         onError: (message) => callbacks.onError(message),
       },
       signal,
@@ -77,7 +79,7 @@ export class AskSeraUseCase {
       gameResult,
       gameState,
       knownPlayerName,
-      lyricsReadyTitle,
+      extras,
     )
   }
 

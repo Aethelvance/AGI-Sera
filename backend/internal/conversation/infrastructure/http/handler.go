@@ -30,6 +30,32 @@ type Handler struct {
 	corsOrigin    string
 	modelName     string
 	voiceName     string
+
+	prosodyMu     sync.Mutex
+	lastProsody   *domain.VocalProsody
+	lastProsodyAt time.Time
+}
+
+func (h *Handler) recordProsody(p *domain.VocalProsody) {
+	if p == nil || p.Confidence <= 0 {
+		return
+	}
+	cp := *p
+	h.prosodyMu.Lock()
+	h.lastProsody = &cp
+	h.lastProsodyAt = time.Now()
+	h.prosodyMu.Unlock()
+}
+
+func (h *Handler) consumeRecentProsody() *domain.VocalProsody {
+	h.prosodyMu.Lock()
+	defer h.prosodyMu.Unlock()
+	if h.lastProsody == nil || time.Since(h.lastProsodyAt) > 15*time.Second {
+		return nil
+	}
+	cp := *h.lastProsody
+	h.lastProsody = nil
+	return &cp
 }
 
 func NewHandler(
@@ -62,6 +88,7 @@ func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.handleHealth)
 	mux.HandleFunc("POST /api/v1/conversation/ask", h.handleAsk)
+	mux.HandleFunc("GET /api/v1/conversation/mood", h.handleMood)
 	mux.HandleFunc("GET /api/v1/vision/health", h.handleVisionHealth)
 	mux.HandleFunc("GET /api/v1/vision/state", h.handleVisionState)
 	mux.HandleFunc("POST /api/v1/vision/analyze", h.handleVisionAnalyze)
@@ -205,13 +232,22 @@ func (h *Handler) handleVisionReset(w http.ResponseWriter, r *http.Request) {
 }
 
 type askRequest struct {
-	Prompt           string                  `json:"prompt"`
-	History          []domain.HistoryMessage `json:"history"`
-	ProactiveTrigger string                  `json:"proactiveTrigger"`
-	KnownPlayerName  string                  `json:"knownPlayerName,omitempty"`
-	LyricsReadyTitle string                  `json:"lyricsReadyTitle,omitempty"`
-	GameResult       *domain.GameOverContext `json:"gameResult,omitempty"`
-	GameState        *domain.LiveGameState   `json:"gameState,omitempty"`
+	Prompt           string                     `json:"prompt"`
+	History          []domain.HistoryMessage    `json:"history"`
+	ProactiveTrigger string                     `json:"proactiveTrigger"`
+	KnownPlayerName  string                     `json:"knownPlayerName,omitempty"`
+	LyricsReadyTitle string                     `json:"lyricsReadyTitle,omitempty"`
+	GameResult       *domain.GameOverContext    `json:"gameResult,omitempty"`
+	GameCallout      *domain.GameCalloutContext `json:"gameCallout,omitempty"`
+	DJContext        *domain.DJContext          `json:"djContext,omitempty"`
+	GameState        *domain.LiveGameState      `json:"gameState,omitempty"`
+	FacialExpression *domain.FacialExpression   `json:"facialExpression,omitempty"`
+	VocalProsody     *domain.VocalProsody       `json:"vocalProsody,omitempty"`
+}
+
+func (h *Handler) handleMood(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(h.askUseCase.CurrentMood())
 }
 
 type recordScoreRequest struct {
@@ -311,6 +347,11 @@ func (h *Handler) handleAsk(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 
+	prosody := body.VocalProsody
+	if prosody == nil && strings.TrimSpace(body.ProactiveTrigger) == "" {
+		prosody = h.consumeRecentProsody()
+	}
+
 	err := h.askUseCase.Execute(r.Context(), application.AskSeraInput{
 		Prompt:           body.Prompt,
 		History:          body.History,
@@ -318,7 +359,11 @@ func (h *Handler) handleAsk(w http.ResponseWriter, r *http.Request) {
 		KnownPlayerName:  body.KnownPlayerName,
 		LyricsReadyTitle: body.LyricsReadyTitle,
 		GameResult:       body.GameResult,
+		GameCallout:      body.GameCallout,
+		DJContext:        body.DJContext,
 		GameState:        body.GameState,
+		FacialExpression: body.FacialExpression,
+		VocalProsody:     prosody,
 	}, writeEvent)
 
 	if err != nil && r.Context().Err() == nil {

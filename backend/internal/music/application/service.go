@@ -16,27 +16,34 @@ import (
 	"agi-sera/backend/internal/music/domain"
 )
 
-// PlayRequestResult tells callers whether a track (or Artist Radio queue) is immediately playable
+// PlayRequestResult tells callers whether a track (or Artist Radio / DJ Vibe Set queue) is immediately playable
 // from local cache or a background download job was started to prepare it.
 type PlayRequestResult struct {
 	ImmediateTrack *domain.Track       `json:"track,omitempty"`
 	Queue          []domain.Track      `json:"queue,omitempty"`
 	ArtistLabel    string              `json:"artistLabel,omitempty"`
+	VibeKey        string              `json:"vibeKey,omitempty"`
+	VibeLabel      string              `json:"vibeLabel,omitempty"`
+	IsDJSet        bool                `json:"isDjSet,omitempty"`
 	Job            *domain.DownloadJob `json:"job,omitempty"`
 	MusicMode      bool                `json:"musicMode"`
 }
 
 // ManageMusicUseCase orchestrates local music library lookup, optional read-only SpotifyUltimate
-// catalog with synced karaoke lyrics, random base selection, and async yt-dlp download jobs.
+// catalog with synced karaoke lyrics, semantic vibe/mood sets, random base selection, and async yt-dlp jobs.
 type ManageMusicUseCase struct {
-	repo       domain.LibraryRepositoryPort
-	downloader domain.AudioDownloaderPort
-	external   domain.ExternalCatalogPort
-	lyricsSync domain.LyricsSyncProviderPort
+	repo           domain.LibraryRepositoryPort
+	downloader     domain.AudioDownloaderPort
+	external       domain.ExternalCatalogPort
+	lyricsSync     domain.LyricsSyncProviderPort
+	vibeRepo       domain.VibeRepositoryPort
+	vibeClassifier domain.VibeTagClassifierPort
+	vibeReranker   domain.VibeRerankerPort
 
 	mu         sync.RWMutex
 	jobs       map[string]*domain.DownloadJob
 	lyricsJobs map[string]*domain.LyricsSyncState
+	vibes      map[string]domain.TrackVibeProfile
 }
 
 func NewManageMusicUseCase(
@@ -52,7 +59,335 @@ func NewManageMusicUseCase(
 		lyricsSync: lyricsSync,
 		jobs:       make(map[string]*domain.DownloadJob),
 		lyricsJobs: make(map[string]*domain.LyricsSyncState),
+		vibes:      make(map[string]domain.TrackVibeProfile),
 	}
+}
+
+// ConfigureVibes loads cached semantic track moods/vibes and classifies any uncached tracks in the background.
+func (uc *ManageMusicUseCase) ConfigureVibes(repo domain.VibeRepositoryPort, classifier domain.VibeTagClassifierPort) {
+	uc.mu.Lock()
+	uc.vibeRepo = repo
+	uc.vibeClassifier = classifier
+	if repo != nil {
+		if loaded, err := repo.LoadAll(); err == nil && len(loaded) > 0 {
+			uc.vibes = loaded
+		}
+	}
+	cachedCount := len(uc.vibes)
+	uc.mu.Unlock()
+
+	log.Printf("[music-vibes] loaded %d cached track vibe profiles", cachedCount)
+	if classifier != nil {
+		go uc.indexMissingVibesAsync()
+	}
+}
+
+// SetVibeReranker injects the optional TypeSafe JEV System One reranker for lyric-aware DJ curation.
+func (uc *ManageMusicUseCase) SetVibeReranker(reranker domain.VibeRerankerPort) {
+	uc.mu.Lock()
+	uc.vibeReranker = reranker
+	uc.mu.Unlock()
+}
+
+func (uc *ManageMusicUseCase) extractTrackLyricSnippet(ctx context.Context, trackID string) string {
+	doc, ok, err := uc.GetTrackLyrics(ctx, trackID)
+	if err != nil || !ok || doc == nil {
+		return ""
+	}
+	return domain.ExtractLyricSnippet(doc)
+}
+
+func (uc *ManageMusicUseCase) indexMissingVibesAsync() {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	tracks, err := uc.ListTracks(ctx)
+	if err != nil || len(tracks) == 0 {
+		return
+	}
+
+	uc.mu.RLock()
+	classifier := uc.vibeClassifier
+	repo := uc.vibeRepo
+	missing := make([]domain.Track, 0, len(tracks))
+	for _, tr := range tracks {
+		if tr.IsBase {
+			continue
+		}
+		if _, ok := uc.vibes[tr.ID]; !ok {
+			missing = append(missing, tr)
+		}
+	}
+	uc.mu.RUnlock()
+
+	if classifier == nil || len(missing) == 0 {
+		return
+	}
+
+	for i := range missing {
+		if missing[i].HasLyrics {
+			missing[i].LyricSnippet = uc.extractTrackLyricSnippet(ctx, missing[i].ID)
+		}
+	}
+
+	log.Printf("[music-vibes] indexing %d uncached tracks in parallel batches...", len(missing))
+	const batchSize = 25
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	var countMu sync.Mutex
+	classifiedTotal := 0
+
+	for start := 0; start < len(missing); start += batchSize {
+		end := start + batchSize
+		if end > len(missing) {
+			end = len(missing)
+		}
+		batch := missing[start:end]
+		sIdx, eIdx := start, end
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			profiles, batchErr := classifier.ClassifyBatch(ctx, batch)
+			if batchErr != nil {
+				log.Printf("[music-vibes] batch %d..%d failed: %v", sIdx, eIdx, batchErr)
+				return
+			}
+			if len(profiles) == 0 {
+				return
+			}
+
+			uc.mu.Lock()
+			for _, p := range profiles {
+				uc.vibes[p.TrackID] = p
+			}
+			snapshot := make(map[string]domain.TrackVibeProfile, len(uc.vibes))
+			for k, v := range uc.vibes {
+				snapshot[k] = v
+			}
+			uc.mu.Unlock()
+
+			countMu.Lock()
+			classifiedTotal += len(profiles)
+			totalNow := classifiedTotal
+			countMu.Unlock()
+
+			if repo != nil {
+				_ = repo.SaveAll(snapshot)
+			}
+			log.Printf("[music-vibes] batch %d..%d ok (+%d, total=%d)", sIdx, eIdx, len(profiles), totalNow)
+		}()
+	}
+	wg.Wait()
+	log.Printf("[music-vibes] finished indexing +%d tracks (total cached=%d)", classifiedTotal, len(uc.snapshotVibes()))
+}
+
+func (uc *ManageMusicUseCase) classifySingleTrackAsync(track domain.Track) {
+	uc.mu.RLock()
+	classifier := uc.vibeClassifier
+	repo := uc.vibeRepo
+	_, already := uc.vibes[track.ID]
+	uc.mu.RUnlock()
+	if classifier == nil || already || track.IsBase {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		profiles, err := classifier.ClassifyBatch(ctx, []domain.Track{track})
+		if err != nil || len(profiles) == 0 {
+			return
+		}
+		uc.mu.Lock()
+		for _, p := range profiles {
+			uc.vibes[p.TrackID] = p
+		}
+		snapshot := make(map[string]domain.TrackVibeProfile, len(uc.vibes))
+		for k, v := range uc.vibes {
+			snapshot[k] = v
+		}
+		uc.mu.Unlock()
+		if repo != nil {
+			_ = repo.SaveAll(snapshot)
+		}
+	}()
+}
+
+func (uc *ManageMusicUseCase) snapshotVibes() map[string]domain.TrackVibeProfile {
+	uc.mu.RLock()
+	defer uc.mu.RUnlock()
+	out := make(map[string]domain.TrackVibeProfile, len(uc.vibes))
+	for k, v := range uc.vibes {
+		out[k] = v
+	}
+	return out
+}
+
+// CurateDJSet builds a coherent 4-20 track set from local tracks matching open-ended mood keywords,
+// macro-vibe, energy range, language, and optional lead artist — using real lyric snippets + JEV reranking when configured.
+func (uc *ManageMusicUseCase) CurateDJSet(
+	ctx context.Context,
+	criteria domain.MoodCurateCriteria,
+) (PlayRequestResult, float64, error) {
+	tracks, err := uc.ListTracks(ctx)
+	if err != nil || len(tracks) == 0 {
+		return PlayRequestResult{}, 0, fmt.Errorf("biblioteca local vacía")
+	}
+
+	limit := criteria.Limit
+	if limit <= 0 {
+		limit = 5
+	}
+	if limit < 4 {
+		limit = 4
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	criteria.Limit = limit
+
+	profiles := uc.snapshotVibes()
+	if len(profiles) == 0 {
+		// Graceful fallback before initial indexing finishes
+		sample := uc.SamplePartyTracks(ctx, criteria.ExcludeTitles, limit)
+		if len(sample) == 0 {
+			return PlayRequestResult{}, 0, fmt.Errorf("sin pistas disponibles")
+		}
+		first := sample[0]
+		return PlayRequestResult{
+			ImmediateTrack: &first,
+			Queue:          sample,
+			VibeKey:        criteria.Vibe,
+			VibeLabel:      domain.VibeDisplayName(criteria.MoodLabel),
+			IsDJSet:        true,
+			MusicMode:      true,
+		}, 1.0, nil
+	}
+
+	poolLimit := max(36, limit*2)
+	if poolLimit > 36 {
+		poolLimit = 36
+	}
+	candidates := domain.SelectTopMoodCandidates(tracks, profiles, criteria, poolLimit)
+
+	// Ensure requested lead artist (e.g. "De La Rose") is present in candidates even if tagged under another macro-vibe
+	if strings.TrimSpace(criteria.LeadArtist) != "" {
+		leadTracks := domain.FindTracksByArtist(criteria.LeadArtist, tracks)
+		if len(leadTracks) > 0 {
+			hasLead := false
+			for _, c := range candidates {
+				if c.Track.ID == leadTracks[0].ID {
+					hasLead = true
+					break
+				}
+			}
+			if !hasLead {
+				leadVibe := criteria.Vibe
+				if p, ok := profiles[leadTracks[0].ID]; ok && p.Vibe != "" {
+					leadVibe = p.Vibe
+				}
+				candidates = append([]domain.VibeCandidate{{
+					Track:      leadTracks[0],
+					Vibe:       leadVibe,
+					LocalScore: 9.0,
+				}}, candidates...)
+				if len(candidates) > 36 {
+					candidates = candidates[:36]
+				}
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return PlayRequestResult{}, 0, nil
+	}
+
+	// Stage 2: Enrich top <=36 candidates with real local lyric snippets (<4ms SSD reads)
+	// and rerank via JEV System One in <=2 parallel batches of <=18 rows (~600ms total!)
+	uc.mu.RLock()
+	reranker := uc.vibeReranker
+	uc.mu.RUnlock()
+
+	if reranker != nil && len(candidates) >= 3 {
+		for i := range candidates {
+			if candidates[i].Track.HasLyrics {
+				candidates[i].LyricSnippet = uc.extractTrackLyricSnippet(ctx, candidates[i].Track.ID)
+			}
+		}
+		jevCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
+		scores, src, latMs, inTok, rErr := reranker.RerankCandidates(jevCtx, criteria, candidates)
+		cancel()
+		if rErr == nil && len(scores) > 0 {
+			passedStrict := make([]domain.VibeCandidate, 0, len(candidates))
+			passedRelaxed := make([]domain.VibeCandidate, 0, len(candidates))
+			for i := range candidates {
+				if prob, ok := scores[candidates[i].Track.ID]; ok {
+					candidates[i].JEVScore = prob
+					if prob >= 0.55 {
+						passedStrict = append(passedStrict, candidates[i])
+					}
+					if prob >= 0.40 {
+						passedRelaxed = append(passedRelaxed, candidates[i])
+					}
+				}
+			}
+			minTarget := min(4, limit)
+			chosenPool := candidates
+			if len(passedStrict) >= minTarget {
+				chosenPool = passedStrict
+			} else if len(passedRelaxed) >= minTarget {
+				chosenPool = passedRelaxed
+			}
+			sort.SliceStable(chosenPool, func(i, j int) bool {
+				si := chosenPool[i].JEVScore*0.80 + minFloat(1.0, chosenPool[i].LocalScore/10.0)*0.20
+				sj := chosenPool[j].JEVScore*0.80 + minFloat(1.0, chosenPool[j].LocalScore/10.0)*0.20
+				return si > sj
+			})
+			candidates = chosenPool
+			log.Printf(
+				"[music-jev] source=%s mood=%q candidates=%d strict>=0.55=%d selected_pool=%d latency=%dms in_tok=%d",
+				src, criteria.MoodLabel, len(scores), len(passedStrict), len(candidates), latMs, inTok,
+			)
+		} else if rErr != nil {
+			log.Printf("[music-jev] fallback to local vibes (%s): %v", src, rErr)
+		}
+	}
+
+	set, dominantVibe, avgScore := domain.OrderDiverseSet(candidates, limit, criteria.LeadArtist, criteria.Vibe)
+	if len(set) == 0 {
+		return PlayRequestResult{}, 0, nil
+	}
+	label := strings.TrimSpace(criteria.MoodLabel)
+	if label == "" {
+		label = domain.VibeDisplayName(dominantVibe)
+	}
+	first := set[0]
+	return PlayRequestResult{
+		ImmediateTrack: &first,
+		Queue:          set,
+		VibeKey:        dominantVibe,
+		VibeLabel:      label,
+		IsDJSet:        true,
+		MusicMode:      true,
+	}, avgScore, nil
+}
+
+func minFloat(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// SampleDJVibes summarizes distinct local karaoke vibes (excluding current/skipped vibe) for Sera DJ.
+func (uc *ManageMusicUseCase) SampleDJVibes(ctx context.Context, excludeVibe string, excludeTitles []string) []domain.VibeBucketSummary {
+	tracks, err := uc.ListTracks(ctx)
+	if err != nil || len(tracks) == 0 {
+		return nil
+	}
+	return domain.SummarizeAvailableVibes(tracks, uc.snapshotVibes(), excludeVibe, excludeTitles)
 }
 
 func newShortID(prefix string) string {
@@ -227,6 +562,145 @@ func (uc *ManageMusicUseCase) StartLyricsSync(track domain.Track, audioPath stri
 		}
 		uc.mu.Unlock()
 	}()
+}
+
+// SamplePartyTracks returns a diverse random sample of local tracks with synced karaoke lyrics,
+// prioritizing distinct artists and excluding recently played or skipped titles.
+func (uc *ManageMusicUseCase) SamplePartyTracks(ctx context.Context, excludeTitles []string, limit int) []domain.Track {
+	if limit <= 0 {
+		limit = 10
+	}
+	tracks, err := uc.ListTracks(ctx)
+	if err != nil || len(tracks) == 0 {
+		return nil
+	}
+	excluded := make(map[string]bool, len(excludeTitles))
+	for _, t := range excludeTitles {
+		if norm := domain.NormalizeText(t); norm != "" {
+			excluded[norm] = true
+		}
+	}
+
+	pool := make([]domain.Track, 0, len(tracks))
+	for _, tr := range tracks {
+		if !tr.HasLyrics || tr.IsBase {
+			continue
+		}
+		if excluded[domain.NormalizeText(tr.Title)] {
+			continue
+		}
+		pool = append(pool, tr)
+	}
+	if len(pool) == 0 {
+		for _, tr := range tracks {
+			if tr.HasLyrics {
+				pool = append(pool, tr)
+			}
+		}
+	}
+	if len(pool) == 0 {
+		return nil
+	}
+
+	mrand.Shuffle(len(pool), func(i, j int) { pool[i], pool[j] = pool[j], pool[i] })
+
+	seenArtist := make(map[string]bool, limit)
+	chosen := make([]domain.Track, 0, limit)
+	// Pass 1: maximize artist variety
+	for _, tr := range pool {
+		ak := domain.NormalizeText(tr.Artist)
+		if ak != "" && seenArtist[ak] {
+			continue
+		}
+		if ak != "" {
+			seenArtist[ak] = true
+		}
+		chosen = append(chosen, tr)
+		if len(chosen) >= limit {
+			return chosen
+		}
+	}
+	// Pass 2: fill remaining slots if needed
+	for _, tr := range pool {
+		if len(chosen) >= limit {
+			break
+		}
+		dup := false
+		for _, c := range chosen {
+			if c.ID == tr.ID {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			chosen = append(chosen, tr)
+		}
+	}
+	return chosen
+}
+
+// RequestLocalOnlyPlay resolves a DJ song or artist request strictly from the local/SpotifyUltimate
+// catalog (never invoking yt-dlp), guaranteeing instant crossfades with 3D karaoke.
+func (uc *ManageMusicUseCase) RequestLocalOnlyPlay(
+	ctx context.Context,
+	rawQuery string,
+	musicMode bool,
+	byArtist bool,
+) (PlayRequestResult, error) {
+	query := strings.TrimSpace(rawQuery)
+	tracks, err := uc.ListTracks(ctx)
+	if err != nil || len(tracks) == 0 {
+		return PlayRequestResult{}, fmt.Errorf("biblioteca local vacía")
+	}
+
+	if query != "" {
+		if byArtist {
+			artistTracks := domain.FindTracksByArtist(query, tracks)
+			if len(artistTracks) > 0 {
+				first := artistTracks[0]
+				return PlayRequestResult{
+					ImmediateTrack: &first,
+					Queue:          artistTracks,
+					ArtistLabel:    query,
+					MusicMode:      musicMode,
+				}, nil
+			}
+		}
+
+		if match, score := domain.FindLocalMatch(query, tracks); score >= 0.52 && match.ID != "" {
+			matchCopy := match
+			return PlayRequestResult{
+				ImmediateTrack: &matchCopy,
+				MusicMode:      musicMode,
+			}, nil
+		}
+
+		if artistTracks := domain.FindTracksByArtist(query, tracks); len(artistTracks) > 0 {
+			first := artistTracks[0]
+			return PlayRequestResult{
+				ImmediateTrack: &first,
+				Queue:          artistTracks,
+				ArtistLabel:    query,
+				MusicMode:      musicMode,
+			}, nil
+		}
+
+		if fuzzy := domain.SearchLocalTracks(query, tracks, 3); len(fuzzy) > 0 {
+			first := fuzzy[0]
+			return PlayRequestResult{
+				ImmediateTrack: &first,
+				MusicMode:      musicMode,
+			}, nil
+		}
+	}
+
+	if fallback, ok := uc.PickRandomPartyTrack(ctx); ok {
+		return PlayRequestResult{
+			ImmediateTrack: &fallback,
+			MusicMode:      musicMode,
+		}, nil
+	}
+	return PlayRequestResult{}, fmt.Errorf("no se encontró pista local para %q", query)
 }
 
 // PickRandomPartyTrack picks a random track with synced karaoke lyrics for instant Modo Fiesta.
@@ -553,25 +1027,17 @@ func (uc *ManageMusicUseCase) runDownloadJob(jobID, query string, markAsBase boo
 		}
 	}
 
-	// Re-check local library by exact SourceURL / Title in case it already exists under another query
-	if tracks, listErr := uc.repo.List(ctx); listErr == nil {
-		for _, cand := range candidates[:1] {
-			for _, tr := range tracks {
-				if (tr.SourceURL != "" && tr.SourceURL == cand.URL) ||
-					(domain.NormalizeText(tr.Title) == domain.NormalizeText(cand.Title) && tr.Title != "") {
-					trCopy := tr
-					uc.updateJob(jobID, func(j *domain.DownloadJob) {
-						j.Status = domain.StatusReady
-						j.Percent = 100
-						j.Title = trCopy.Title
-						j.Artist = trCopy.Artist
-						j.Track = &trCopy
-						j.Message = fmt.Sprintf("Lista: %s", trCopy.Title)
-					})
-					return
-				}
+	// Snapshot local library to prevent downloading any duplicate YouTube URL or title across attempts
+	existingTracks, _ := uc.repo.List(ctx)
+	findExistingDuplicate := func(cand domain.SearchCandidate) (domain.Track, bool) {
+		candNormTitle := domain.NormalizeText(cand.Title)
+		for _, tr := range existingTracks {
+			if (tr.SourceURL != "" && cand.URL != "" && tr.SourceURL == cand.URL) ||
+				(candNormTitle != "" && domain.NormalizeText(tr.Title) == candNormTitle) {
+				return tr, true
 			}
 		}
+		return domain.Track{}, false
 	}
 
 	var lastErr error
@@ -581,6 +1047,19 @@ func (uc *ManageMusicUseCase) runDownloadJob(jobID, query string, markAsBase boo
 	}
 
 	for _, cand := range candidates[:maxAttempts] {
+		if existing, ok := findExistingDuplicate(cand); ok {
+			trCopy := existing
+			uc.updateJob(jobID, func(j *domain.DownloadJob) {
+				j.Status = domain.StatusReady
+				j.Percent = 100
+				j.Title = trCopy.Title
+				j.Artist = trCopy.Artist
+				j.Track = &trCopy
+				j.PendingArtistQueries = pendingArtistQueries
+				j.Message = fmt.Sprintf("Lista: %s", trCopy.Title)
+			})
+			return
+		}
 		trackID := newShortID("trk")
 		fileName := trackID + ".m4a"
 		destPath, pathErr := uc.repo.AudioPath(fileName)
@@ -628,8 +1107,9 @@ func (uc *ManageMusicUseCase) runDownloadJob(jobID, query string, markAsBase boo
 		}
 
 		log.Printf("[music] ready job=%s id=%s title=%q artist=%q base=%v", jobID, track.ID, track.Title, track.Artist, track.IsBase)
-		// Kick off background multi-source + Whisper GPU lyric sync without delaying playback!
+		// Kick off background multi-source + Whisper GPU lyric sync & semantic vibe tagging without delaying playback!
 		uc.StartLyricsSync(track, destPath)
+		uc.classifySingleTrackAsync(track)
 
 		trCopy := track
 		uc.updateJob(jobID, func(j *domain.DownloadJob) {

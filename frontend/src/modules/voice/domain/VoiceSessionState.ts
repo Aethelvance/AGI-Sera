@@ -23,6 +23,7 @@ export interface AssistantVoiceContext {
   readonly speaking: boolean
   readonly currentUtterance: string
   readonly lastMessage: string
+  readonly directBooth?: boolean
 }
 
 export interface VoiceGatewayCallbacks {

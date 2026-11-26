@@ -34,7 +34,12 @@ export interface SwarmMiniGame {
   isActive(): boolean
   getVisualBlend(): number
   getHudSnapshot(): GameHudSnapshot
-  start(playerName: string, currentTopScore?: number, seedPositions?: Float32Array): void
+  start(
+    playerName: string,
+    currentTopScore?: number,
+    seedPositions?: Float32Array,
+    difficultyBoost?: number,
+  ): void
   abortToCloud(): void
   triggerGameOver(): void
   step(
