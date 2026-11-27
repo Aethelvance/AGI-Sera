@@ -40,10 +40,12 @@ type ManageMusicUseCase struct {
 	vibeClassifier domain.VibeTagClassifierPort
 	vibeReranker   domain.VibeRerankerPort
 
-	mu         sync.RWMutex
-	jobs       map[string]*domain.DownloadJob
-	lyricsJobs map[string]*domain.LyricsSyncState
-	vibes      map[string]domain.TrackVibeProfile
+	mu            sync.RWMutex
+	vibeSaveMu    sync.Mutex
+	jobs          map[string]*domain.DownloadJob
+	lyricsJobs    map[string]*domain.LyricsSyncState
+	lyricsCancels map[string]context.CancelFunc
+	vibes         map[string]domain.TrackVibeProfile
 }
 
 func NewManageMusicUseCase(
@@ -53,13 +55,14 @@ func NewManageMusicUseCase(
 	lyricsSync domain.LyricsSyncProviderPort,
 ) *ManageMusicUseCase {
 	return &ManageMusicUseCase{
-		repo:       repo,
-		downloader: downloader,
-		external:   external,
-		lyricsSync: lyricsSync,
-		jobs:       make(map[string]*domain.DownloadJob),
-		lyricsJobs: make(map[string]*domain.LyricsSyncState),
-		vibes:      make(map[string]domain.TrackVibeProfile),
+		repo:          repo,
+		downloader:    downloader,
+		external:      external,
+		lyricsSync:    lyricsSync,
+		jobs:          make(map[string]*domain.DownloadJob),
+		lyricsJobs:    make(map[string]*domain.LyricsSyncState),
+		lyricsCancels: make(map[string]context.CancelFunc),
+		vibes:         make(map[string]domain.TrackVibeProfile),
 	}
 }
 
@@ -163,10 +166,6 @@ func (uc *ManageMusicUseCase) indexMissingVibesAsync() {
 			for _, p := range profiles {
 				uc.vibes[p.TrackID] = p
 			}
-			snapshot := make(map[string]domain.TrackVibeProfile, len(uc.vibes))
-			for k, v := range uc.vibes {
-				snapshot[k] = v
-			}
 			uc.mu.Unlock()
 
 			countMu.Lock()
@@ -175,7 +174,12 @@ func (uc *ManageMusicUseCase) indexMissingVibesAsync() {
 			countMu.Unlock()
 
 			if repo != nil {
+				// Serialize disk persistence & snapshot freshly under vibeSaveMu so older snapshots
+				// can never overwrite newer concurrent batch writes!
+				uc.vibeSaveMu.Lock()
+				snapshot := uc.snapshotVibes()
 				_ = repo.SaveAll(snapshot)
+				uc.vibeSaveMu.Unlock()
 			}
 			log.Printf("[music-vibes] batch %d..%d ok (+%d, total=%d)", sIdx, eIdx, len(profiles), totalNow)
 		}()
@@ -204,13 +208,12 @@ func (uc *ManageMusicUseCase) classifySingleTrackAsync(track domain.Track) {
 		for _, p := range profiles {
 			uc.vibes[p.TrackID] = p
 		}
-		snapshot := make(map[string]domain.TrackVibeProfile, len(uc.vibes))
-		for k, v := range uc.vibes {
-			snapshot[k] = v
-		}
 		uc.mu.Unlock()
 		if repo != nil {
+			uc.vibeSaveMu.Lock()
+			snapshot := uc.snapshotVibes()
 			_ = repo.SaveAll(snapshot)
+			uc.vibeSaveMu.Unlock()
 		}
 	}()
 }
@@ -514,11 +517,15 @@ func (uc *ManageMusicUseCase) StartLyricsSync(track domain.Track, audioPath stri
 		absPath = resolved
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+
 	uc.mu.Lock()
 	if existing, ok := uc.lyricsJobs[track.ID]; ok && (existing.Status == "fetching" || existing.Status == "aligning" || existing.Status == "ready") {
 		uc.mu.Unlock()
+		cancel()
 		return
 	}
+	uc.lyricsCancels[track.ID] = cancel
 	uc.lyricsJobs[track.ID] = &domain.LyricsSyncState{
 		TrackID:    track.ID,
 		TrackTitle: track.Title,
@@ -526,14 +533,23 @@ func (uc *ManageMusicUseCase) StartLyricsSync(track domain.Track, audioPath stri
 		Message:    fmt.Sprintf("Buscando y sincronizando letra de «%s»…", track.Title),
 		UpdatedAt:  time.Now(),
 	}
+	uc.pruneOldLyricsJobsLocked()
 	uc.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
+		defer func() {
+			cancel()
+			uc.mu.Lock()
+			delete(uc.lyricsCancels, track.ID)
+			uc.mu.Unlock()
+		}()
 
 		onPartial := func(partial *domain.SyncedLyrics, source string) {
-			if partial == nil || len(partial.Lines) == 0 {
+			if ctx.Err() != nil || partial == nil || len(partial.Lines) == 0 {
+				return
+			}
+			// Guard against resurrected writes if track was deleted mid-sync
+			if _, exists, _ := uc.repo.GetByID(ctx, track.ID); !exists {
 				return
 			}
 			_ = uc.repo.SaveLyrics(ctx, track.ID, partial)
@@ -551,6 +567,9 @@ func (uc *ManageMusicUseCase) StartLyricsSync(track domain.Track, audioPath stri
 		}
 
 		lyricsDoc, source, err := uc.lyricsSync.FetchAndSync(ctx, track, absPath, onPartial)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil || lyricsDoc == nil || len(lyricsDoc.Lines) == 0 {
 			uc.mu.Lock()
 			uc.lyricsJobs[track.ID] = &domain.LyricsSyncState{
@@ -564,6 +583,10 @@ func (uc *ManageMusicUseCase) StartLyricsSync(track domain.Track, audioPath stri
 			return
 		}
 
+		// Verify track still exists before persisting lyrics/metadata (prevents deleted-track resurrection)
+		if _, exists, _ := uc.repo.GetByID(ctx, track.ID); !exists {
+			return
+		}
 		if saveErr := uc.repo.SaveLyrics(ctx, track.ID, lyricsDoc); saveErr == nil {
 			updatedTrack := track
 			updatedTrack.HasLyrics = true
@@ -582,6 +605,18 @@ func (uc *ManageMusicUseCase) StartLyricsSync(track domain.Track, audioPath stri
 		}
 		uc.mu.Unlock()
 	}()
+}
+
+func (uc *ManageMusicUseCase) pruneOldLyricsJobsLocked() {
+	if len(uc.lyricsJobs) <= 64 {
+		return
+	}
+	cutoff := time.Now().Add(-30 * time.Minute)
+	for id, st := range uc.lyricsJobs {
+		if st.Status != "fetching" && st.Status != "aligning" && st.UpdatedAt.Before(cutoff) {
+			delete(uc.lyricsJobs, id)
+		}
+	}
 }
 
 // SamplePartyTracks returns a diverse random sample of local tracks with synced karaoke lyrics,
@@ -792,6 +827,14 @@ func (uc *ManageMusicUseCase) SetBaseTrack(ctx context.Context, id string, isBas
 }
 
 func (uc *ManageMusicUseCase) DeleteTrack(ctx context.Context, id string) error {
+	uc.mu.Lock()
+	if cancel, ok := uc.lyricsCancels[id]; ok {
+		cancel()
+		delete(uc.lyricsCancels, id)
+	}
+	delete(uc.lyricsJobs, id)
+	delete(uc.vibes, id)
+	uc.mu.Unlock()
 	return uc.repo.Delete(ctx, id)
 }
 

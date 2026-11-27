@@ -444,7 +444,14 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		speechMu.Unlock()
 	}
 
-	if err := emit(domain.StreamEvent{Type: domain.EventThinking}); err != nil {
+	var emitMu sync.Mutex
+	safeEmit := func(event domain.StreamEvent) error {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		return emit(event)
+	}
+
+	if err := safeEmit(domain.StreamEvent{Type: domain.EventThinking}); err != nil {
 		return err
 	}
 
@@ -484,7 +491,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 						VoiceID:         chunk.VoiceID,
 					}
 					chunkIdx++
-					return emit(ev)
+					return safeEmit(ev)
 				},
 			)
 			if synthErr != nil {
@@ -504,7 +511,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		nextIndex++
 		allSentences = append(allSentences, sentence)
 
-		if err := emit(domain.StreamEvent{
+		if err := safeEmit(domain.StreamEvent{
 			Type:  domain.EventSentence,
 			Index: idx,
 			Text:  sentence,
@@ -648,7 +655,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 				resetSpeechToDefault()
 			}
 			actionCopy := action
-			return emit(domain.StreamEvent{
+			return safeEmit(domain.StreamEvent{
 				Type:   domain.EventAction,
 				Action: &actionCopy,
 			})
@@ -659,6 +666,10 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		if tail := sentenceBuf.Flush(); tail != "" {
 			llmErr = enqueueSentence(tail)
 		}
+	}
+	if llmErr != nil {
+		// Cancel in-flight TTS immediately so failed LLM turns don't waste GPU synthesis
+		cancel()
 	}
 
 	close(sentenceQueue)
@@ -672,7 +683,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 	}
 
 	moodPtr := &moodSnap
-	return emit(domain.StreamEvent{
+	return safeEmit(domain.StreamEvent{
 		Type:     domain.EventDone,
 		FullText: strings.Join(allSentences, " "),
 		Mood:     moodPtr,

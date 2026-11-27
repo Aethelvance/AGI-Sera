@@ -32,19 +32,35 @@ const FACE_SAMPLE_INTERVAL_MS = 125
 export class BrowserHandGestureTracker {
   private landmarker: HandLandmarker | null = null
   private faceLandmarker: FaceLandmarker | null = null
+  private initPromise: Promise<void> | null = null
   private readonly controller = new HandGestureController()
   private readonly emotionStabilizer = new FacialEmotionStabilizer()
   private rafId: number | null = null
   private lastVideoTime = -1
+  private lastDetectTimestampMs = 0
+  private lastDetectErrorLogMs = 0
   private lastFaceSampleMs = 0
   private lastMode: ActiveGestureMode = 'none'
   private disposed = false
 
   async init(): Promise<void> {
     if (this.landmarker || this.disposed) return
+    if (this.initPromise) {
+      return this.initPromise
+    }
+    this.initPromise = this.initInternal().finally(() => {
+      this.initPromise = null
+    })
+    return this.initPromise
+  }
+
+  private async initInternal(): Promise<void> {
     const vision = await FilesetResolver.forVisionTasks(WASM_CDN)
+    if (this.disposed) return
+
+    let createdHand: HandLandmarker | null = null
     try {
-      this.landmarker = await HandLandmarker.createFromOptions(vision, {
+      createdHand = await HandLandmarker.createFromOptions(vision, {
         baseOptions: {
           modelAssetPath: HAND_MODEL_URL,
           delegate: 'GPU',
@@ -57,7 +73,7 @@ export class BrowserHandGestureTracker {
       })
     } catch {
       // Fallback gracefully to CPU WASM on mobile GPUs that restrict WebGL2 delegates
-      this.landmarker = await HandLandmarker.createFromOptions(vision, {
+      createdHand = await HandLandmarker.createFromOptions(vision, {
         baseOptions: {
           modelAssetPath: HAND_MODEL_URL,
           delegate: 'CPU',
@@ -70,10 +86,20 @@ export class BrowserHandGestureTracker {
       })
     }
 
+    if (this.disposed) {
+      createdHand?.close()
+      return
+    }
+    if (this.landmarker) {
+      this.landmarker.close()
+    }
+    this.landmarker = createdHand
+
     // Lazily mount FaceLandmarker (52 blendshapes) for stabilized facial emotion without blocking hand gestures
     if (!this.disposed && !this.faceLandmarker) {
+      let createdFace: FaceLandmarker | null = null
       try {
-        this.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+        createdFace = await FaceLandmarker.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath: FACE_MODEL_URL,
             delegate: 'GPU',
@@ -87,7 +113,7 @@ export class BrowserHandGestureTracker {
         })
       } catch {
         try {
-          this.faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+          createdFace = await FaceLandmarker.createFromOptions(vision, {
             baseOptions: {
               modelAssetPath: FACE_MODEL_URL,
               delegate: 'CPU',
@@ -100,9 +126,14 @@ export class BrowserHandGestureTracker {
             minTrackingConfidence: 0.55,
           })
         } catch {
-          this.faceLandmarker = null
+          createdFace = null
         }
       }
+      if (this.disposed) {
+        createdFace?.close()
+        return
+      }
+      this.faceLandmarker = createdFace
     }
   }
 
@@ -129,8 +160,21 @@ export class BrowserHandGestureTracker {
         video.currentTime !== this.lastVideoTime
       ) {
         this.lastVideoTime = video.currentTime
-        const nowMs = performance.now()
-        const result = this.landmarker.detectForVideo(video, nowMs)
+        // MediaPipe VIDEO mode requires strictly monotonically increasing timestamps
+        const nowMs = Math.max(this.lastDetectTimestampMs + 1, performance.now())
+        this.lastDetectTimestampMs = nowMs
+
+        let result: ReturnType<HandLandmarker['detectForVideo']> | null = null
+        try {
+          result = this.landmarker.detectForVideo(video, nowMs)
+        } catch (err) {
+          if (nowMs - this.lastDetectErrorLogMs >= 5000) {
+            this.lastDetectErrorLogMs = nowMs
+            console.warn('[sera-gestures] transient HandLandmarker error recovered:', err)
+          }
+          this.rafId = window.requestAnimationFrame(tick)
+          return
+        }
 
         // Gentle ~8 Hz facial blendshape stabilization (zero FPS impact on 60 FPS particles)
         if (this.faceLandmarker && nowMs - this.lastFaceSampleMs >= FACE_SAMPLE_INTERVAL_MS) {

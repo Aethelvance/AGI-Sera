@@ -51,6 +51,7 @@ active_voice_id: str = DEFAULT_VOICE_FALLBACK
 active_ref_wav: str = ""
 active_ref_text: str = ""
 voices_registry: dict[str, tuple[str, str]] = {}
+builtin_voice_ids: set[str] = set()
 session_voice_ids: list[str] = []
 registry_lock = threading.Lock()
 synth_lock = threading.Lock()
@@ -121,12 +122,14 @@ async def lifespan(_app: FastAPI):
 
     with registry_lock:
         voices_registry.clear()
+        builtin_voice_ids.clear()
         for item in entries:
             vid = str(item.get("id") or "").strip()
             vfile = VOICES_DIR / str(item.get("file") or "")
             vtxt = str(item.get("transcript") or "").strip()
             if vid and vfile.is_file() and vtxt:
                 voices_registry[vid] = (str(vfile), vtxt)
+                builtin_voice_ids.add(vid)
 
     requested = os.environ.get("TTS_VOICE", DEFAULT_VOICE_FALLBACK).strip() or DEFAULT_VOICE_FALLBACK
     entry = next((v for v in entries if v["id"] == requested), entries[0])
@@ -197,6 +200,9 @@ def register_voice(req: RegisterVoiceRequest) -> dict[str, object]:
     safe_id = _SAFE_VOICE_ID_RE.sub("_", req.id.strip()).strip("_")
     if not safe_id:
         raise HTTPException(status_code=400, detail="Invalid voice id")
+    with registry_lock:
+        if safe_id in builtin_voice_ids:
+            raise HTTPException(status_code=400, detail="Cannot overwrite built-in voice id")
     transcript = req.transcript.strip()
     if not transcript:
         raise HTTPException(status_code=400, detail="Transcript must not be empty")
@@ -219,42 +225,54 @@ def register_voice(req: RegisterVoiceRequest) -> dict[str, object]:
 
     SESSION_VOICES_DIR.mkdir(parents=True, exist_ok=True)
     out_path = SESSION_VOICES_DIR / f"{safe_id}.wav"
-    sf.write(str(out_path), audio, sr, format="WAV", subtype="PCM_16")
     out_str = str(out_path)
 
-    # Warm voice clone prompt features under synth_lock via public streaming API (populates _voice_prompt_cache)
+    # Hold synth_lock across WAV write, prompt-cache warmup, registry swap, and old-voice eviction/unlink
+    # so concurrent /synthesize calls NEVER race on _voice_prompt_cache or read a half-written/unlinked WAV!
     t0 = time.perf_counter()
     with synth_lock:
-        _evict_prompt_cache_for_wav(out_str)
-        for _ in model.generate_voice_clone_streaming(
-            text="Hola.",
-            language="Spanish",
-            ref_audio=out_str,
-            ref_text=transcript,
-            chunk_size=STREAM_CHUNK_SIZE,
-        ):
-            break
-    warm_ms = (time.perf_counter() - t0) * 1000.0
+        try:
+            sf.write(out_str, audio, sr, format="WAV", subtype="PCM_16")
+            _evict_prompt_cache_for_wav(out_str)
+            for _ in model.generate_voice_clone_streaming(
+                text="Hola.",
+                language="Spanish",
+                ref_audio=out_str,
+                ref_text=transcript,
+                chunk_size=STREAM_CHUNK_SIZE,
+            ):
+                break
+        except Exception:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        warm_ms = (time.perf_counter() - t0) * 1000.0
 
-    with registry_lock:
-        voices_registry[safe_id] = (out_str, transcript)
-        if safe_id in session_voice_ids:
-            session_voice_ids.remove(safe_id)
-        session_voice_ids.append(safe_id)
+        with registry_lock:
+            voices_registry[safe_id] = (out_str, transcript)
+            if safe_id in session_voice_ids:
+                session_voice_ids.remove(safe_id)
+            session_voice_ids.append(safe_id)
 
-        while len(session_voice_ids) > MAX_SESSION_VOICES:
-            evict_id = session_voice_ids.pop(0)
-            evicted = voices_registry.pop(evict_id, None)
-            if evicted is not None:
-                evict_wav = evicted[0]
-                _evict_prompt_cache_for_wav(evict_wav)
-                try:
-                    Path(evict_wav).unlink(missing_ok=True)
-                except OSError:
-                    pass
+            evicted_wavs: list[str] = []
+            while len(session_voice_ids) > MAX_SESSION_VOICES:
+                evict_id = session_voice_ids.pop(0)
+                evicted = voices_registry.pop(evict_id, None)
+                if evicted is not None:
+                    evicted_wavs.append(evicted[0])
+            active_session_count = len(session_voice_ids)
+
+        for evict_wav in evicted_wavs:
+            _evict_prompt_cache_for_wav(evict_wav)
+            try:
+                Path(evict_wav).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     print(
-        f"[qwen-tts-worker] Registered ephemeral voice id={safe_id} dur={duration_s:.2f}s warm={warm_ms:.0f}ms active_session={len(session_voice_ids)}",
+        f"[qwen-tts-worker] Registered ephemeral voice id={safe_id} dur={duration_s:.2f}s warm={warm_ms:.0f}ms active_session={active_session_count}",
         flush=True,
     )
     return {
@@ -275,10 +293,10 @@ def synthesize(req: SynthesizeRequest) -> Response:
         raise HTTPException(status_code=400, detail="Text must not be empty")
 
     language = LANG_MAP.get(req.lang.lower(), "Spanish")
-    resolved_id, ref_wav, ref_text = _resolve_voice(req.voice)
 
     t0 = time.perf_counter()
     with synth_lock:
+        resolved_id, ref_wav, ref_text = _resolve_voice(req.voice)
         wavs, sample_rate = model.generate_voice_clone(
             text=text,
             language=language,
@@ -317,10 +335,25 @@ async def synthesize_stream(req: SynthesizeRequest, request: Request) -> Streami
         raise HTTPException(status_code=400, detail="Text must not be empty")
 
     language = LANG_MAP.get(req.lang.lower(), "Spanish")
-    resolved_id, ref_wav, ref_text = _resolve_voice(req.voice)
+    resolved_id, _, _ = _resolve_voice(req.voice)
     loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue()
+    queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=16)
     cancel_event = threading.Event()
+
+    def push_safe(item: bytes | Exception | None) -> bool:
+        """Bounded, shutdown-safe queue push with backpressure if the HTTP client stalls."""
+        try:
+            fut = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+            while not cancel_event.is_set():
+                try:
+                    fut.result(timeout=0.25)
+                    return True
+                except TimeoutError:
+                    continue
+            fut.cancel()
+            return False
+        except RuntimeError:
+            return False
 
     def producer() -> None:
         t0 = time.perf_counter()
@@ -329,6 +362,8 @@ async def synthesize_stream(req: SynthesizeRequest, request: Request) -> Streami
             with synth_lock:
                 if cancel_event.is_set():
                     return
+                # Re-resolve inside synth_lock so an evicted ephemeral voice cleanly falls back to default
+                _, ref_wav, ref_text = _resolve_voice(req.voice)
                 for audio_chunk, sr, _timing in model.generate_voice_clone_streaming(
                     text=text,
                     language=language,
@@ -347,17 +382,21 @@ async def synthesize_stream(req: SynthesizeRequest, request: Request) -> Streami
                     if pending is not None:
                         prev_wav, prev_ms = pending
                         frame = struct.pack(">IBf", len(prev_wav), 0, prev_ms) + prev_wav
-                        loop.call_soon_threadsafe(queue.put_nowait, frame)
+                        if not push_safe(frame):
+                            return
                     pending = (wav_bytes, elapsed_ms)
 
                 if pending is not None and not cancel_event.is_set():
                     last_wav, last_ms = pending
                     frame = struct.pack(">IBf", len(last_wav), 1, last_ms) + last_wav
-                    loop.call_soon_threadsafe(queue.put_nowait, frame)
+                    push_safe(frame)
         except Exception as exc:
-            loop.call_soon_threadsafe(queue.put_nowait, exc)
+            push_safe(exc)
         finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+            except (RuntimeError, asyncio.QueueFull):
+                pass
 
     worker_thread = threading.Thread(target=producer, daemon=True)
     worker_thread.start()

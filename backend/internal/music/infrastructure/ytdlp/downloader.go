@@ -12,10 +12,22 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"agi-sera/backend/internal/music/domain"
 )
+
+func configureProcessGroupKill(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 3 * time.Second
+}
 
 var progressPercentRe = regexp.MustCompile(`(\d{1,3}(?:\.\d+)?)%`)
 
@@ -59,6 +71,7 @@ func (d *Downloader) Search(ctx context.Context, query string, maxResults int) (
 		"--no-playlist",
 		fmt.Sprintf("ytsearch%d:%s", maxResults, strings.TrimSpace(query)),
 	)
+	configureProcessGroupKill(cmd)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -144,6 +157,7 @@ func (d *Downloader) DownloadAndNormalize(
 		"-o", rawTemplate,
 		candidate.URL,
 	)
+	configureProcessGroupKill(dlCmd)
 
 	stdoutPipe, err := dlCmd.StdoutPipe()
 	if err != nil {
@@ -231,6 +245,7 @@ func (d *Downloader) DownloadAndNormalize(
 		"-movflags", "+faststart",
 		tmpOut,
 	)
+	configureProcessGroupKill(ffCmd)
 	var ffErr bytes.Buffer
 	ffCmd.Stderr = &ffErr
 	if err := ffCmd.Run(); err != nil {

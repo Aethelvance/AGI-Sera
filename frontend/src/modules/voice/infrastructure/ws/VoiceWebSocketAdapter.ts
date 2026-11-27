@@ -28,6 +28,11 @@ export class VoiceWebSocketAdapter implements VoiceGatewayPort {
   private readonly path: string
   private socket: WebSocket | null = null
   private lastAssistantContext: AssistantVoiceContext | null = null
+  private activeCallbacks: VoiceGatewayCallbacks | null = null
+  private intentionalDisconnect = false
+  private reconnectTimer: number | null = null
+  private reconnectDelayMs = 1000
+  private connectSeq = 0
 
   constructor(path = '/api/v1/voice/ws') {
     this.path = path
@@ -35,7 +40,14 @@ export class VoiceWebSocketAdapter implements VoiceGatewayPort {
 
   connect(callbacks: VoiceGatewayCallbacks): void {
     this.disconnect()
+    this.intentionalDisconnect = false
+    this.activeCallbacks = callbacks
+    this.reconnectDelayMs = 1000
+    this.openSocket(callbacks)
+  }
 
+  private openSocket(callbacks: VoiceGatewayCallbacks): void {
+    const seq = ++this.connectSeq
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const url = `${proto}//${window.location.host}${this.path}`
     const socket = new WebSocket(url)
@@ -43,6 +55,11 @@ export class VoiceWebSocketAdapter implements VoiceGatewayPort {
     this.socket = socket
 
     socket.onopen = () => {
+      if (seq !== this.connectSeq || this.intentionalDisconnect) {
+        socket.close()
+        return
+      }
+      this.reconnectDelayMs = 1000
       if (this.lastAssistantContext) {
         this.sendAssistantState(this.lastAssistantContext)
       }
@@ -50,7 +67,7 @@ export class VoiceWebSocketAdapter implements VoiceGatewayPort {
     }
 
     socket.onmessage = (event: MessageEvent<string>) => {
-      if (typeof event.data !== 'string') return
+      if (seq !== this.connectSeq || typeof event.data !== 'string') return
       let msg: RawVoiceServerMessage
       try {
         msg = JSON.parse(event.data) as RawVoiceServerMessage
@@ -104,14 +121,32 @@ export class VoiceWebSocketAdapter implements VoiceGatewayPort {
     }
 
     socket.onerror = () => {
-      callbacks.onError('No se pudo conectar con el canal de voz (STT).')
+      if (seq !== this.connectSeq || this.intentionalDisconnect) return
+      callbacks.onError('Reconectando canal de voz (STT)…')
     }
 
     socket.onclose = () => {
       if (this.socket === socket) {
         this.socket = null
       }
+      if (seq !== this.connectSeq) return
       callbacks.onClose()
+
+      // Auto-reconnect with bounded exponential backoff ONLY on unexpected disconnects
+      // (never fights intentional disconnect() such as entering Modo Fiesta or muting mic).
+      if (!this.intentionalDisconnect && this.activeCallbacks === callbacks) {
+        const delay = this.reconnectDelayMs
+        this.reconnectDelayMs = Math.min(10_000, this.reconnectDelayMs * 2)
+        if (this.reconnectTimer !== null) {
+          window.clearTimeout(this.reconnectTimer)
+        }
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = null
+          if (!this.intentionalDisconnect && this.activeCallbacks === callbacks) {
+            this.openSocket(callbacks)
+          }
+        }, delay)
+      }
     }
   }
 
@@ -143,6 +178,13 @@ export class VoiceWebSocketAdapter implements VoiceGatewayPort {
   }
 
   disconnect(): void {
+    this.intentionalDisconnect = true
+    this.activeCallbacks = null
+    this.connectSeq++
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     if (this.socket) {
       this.socket.onopen = null
       this.socket.onmessage = null

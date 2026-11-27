@@ -181,13 +181,22 @@ export function SynapticSwarmPoints() {
     if (!shader) return
 
     const safeDelta = Math.min(delta, 0.05)
-    const { motion, visual, stream, mode, isRequesting, sampleVoice, setMode } =
-      useAvatarStore.getState()
+    const {
+      motion,
+      visual,
+      stream,
+      mode,
+      isRequesting,
+      voiceImitationPhase,
+      sampleVoice,
+      setMode,
+    } = useAvatarStore.getState()
     const signal = sampleVoice()
     const d = dynamicsRef.current
 
     const isPlayingAudio = stream.status === 'playing'
-    const isThinking = !isPlayingAudio && (mode === 'thinking' || isRequesting)
+    const isCloningVoice = voiceImitationPhase === 'cloning'
+    const isThinking = !isPlayingAudio && (mode === 'thinking' || isRequesting || isCloningVoice)
     const music = readMusicAudioSample(safeDelta)
 
     if (signal.isSpeaking) {
@@ -199,7 +208,7 @@ export function SynapticSwarmPoints() {
     } else {
       d.silenceElapsed += safeDelta
       if (d.silenceElapsed >= SPEAKING_HANGOVER_SECONDS && !isPlayingAudio) {
-        setMode(isRequesting ? 'thinking' : 'idle')
+        setMode(isRequesting || isCloningVoice ? 'thinking' : 'idle')
       }
     }
 

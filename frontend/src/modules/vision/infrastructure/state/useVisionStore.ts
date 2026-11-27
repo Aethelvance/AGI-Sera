@@ -14,6 +14,7 @@ import { HttpVisionAnalyzerAdapter } from '../http/HttpVisionAnalyzerAdapter'
 const analyzeVisionUseCase = new AnalyzeVisionFrameUseCase(new HttpVisionAnalyzerAdapter())
 const proactiveEngine = new ProactiveCalloutEngine()
 let lastSeenUserActivityAt = 0
+let cameraRequestSeq = 0
 
 export type CameraPermissionStatus = 'idle' | 'requesting' | 'active' | 'denied' | 'error'
 
@@ -59,7 +60,10 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
 
   requestCamera: async () => {
     const current = get()
-    if (current.mediaStream && current.cameraStatus === 'active') {
+    if (
+      (current.mediaStream && current.cameraStatus === 'active') ||
+      current.cameraStatus === 'requesting'
+    ) {
       return
     }
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -70,6 +74,7 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
       return
     }
 
+    const seq = ++cameraRequestSeq
     set({ cameraStatus: 'requesting', cameraError: null })
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -82,10 +87,20 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
         audio: false,
       })
 
+      // If stopCamera() or a newer request happened while awaiting permission, release hardware stream immediately
+      if (seq !== cameraRequestSeq) {
+        for (const track of stream.getTracks()) {
+          track.stop()
+        }
+        return
+      }
+
       const [videoTrack] = stream.getVideoTracks()
       if (videoTrack) {
         videoTrack.addEventListener('ended', () => {
-          get().stopCamera()
+          if (seq === cameraRequestSeq) {
+            get().stopCamera()
+          }
         })
       }
 
@@ -97,6 +112,7 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
         proactiveStage: proactiveEngine.getStage(),
       })
     } catch (err) {
+      if (seq !== cameraRequestSeq) return
       const domErr = err as DOMException | undefined
       if (domErr?.name === 'NotAllowedError' || domErr?.name === 'PermissionDeniedError') {
         set({
@@ -119,6 +135,7 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
   },
 
   stopCamera: () => {
+    cameraRequestSeq++
     const stream = get().mediaStream
     if (stream) {
       for (const track of stream.getTracks()) {

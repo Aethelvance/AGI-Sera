@@ -248,6 +248,7 @@ func main() {
 		Addr:              ":" + cfg.Port,
 		Handler:           handler.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 
 	go func() {

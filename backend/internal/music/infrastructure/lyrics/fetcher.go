@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"agi-sera/backend/internal/music/domain"
@@ -49,13 +50,14 @@ type MultiSourceLyricsProvider struct {
 	sttURL          string
 	studioPythonBin string
 	studioScript    string
-	studioMu        sync.Mutex
+	studioSem       chan struct{}
 }
 
 func NewMultiSourceLyricsProvider(sttURL string) *MultiSourceLyricsProvider {
 	return &MultiSourceLyricsProvider{
 		httpClient: &http.Client{Timeout: 8 * time.Second},
 		sttURL:     strings.TrimRight(strings.TrimSpace(sttURL), "/"),
+		studioSem:  make(chan struct{}, 1),
 	}
 }
 
@@ -1301,9 +1303,15 @@ func (p *MultiSourceLyricsProvider) runStudioAligner(
 	bestPlain string,
 	durationMs int,
 ) (*studioAlignerResponse, error) {
-	// Serialize GPU studio alignment jobs so two HTDemucs/MMS-FA subprocesses never compete for VRAM.
-	p.studioMu.Lock()
-	defer p.studioMu.Unlock()
+	// Context-aware GPU studio alignment gate so waiting callers cancel cleanly and never deadlock.
+	if p.studioSem != nil {
+		select {
+		case p.studioSem <- struct{}{}:
+			defer func() { <-p.studioSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
@@ -1330,6 +1338,16 @@ func (p *MultiSourceLyricsProvider) runStudioAligner(
 	}
 
 	cmd := exec.CommandContext(runCtx, p.studioPythonBin, p.studioScript, "--once")
+	// Isolate child into its own process group so timeout/cancel kills aligner.py AND any ffmpeg grandchildren
+	// without deadlocking stdout/stderr pipes.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 3 * time.Second
 	cmd.Stdin = bytes.NewReader(reqJSON)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

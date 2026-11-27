@@ -16,6 +16,8 @@ const wsAdapter = new VoiceWebSocketAdapter()
 let avatarUnsubscribe: (() => void) | null = null
 let djBoothTranscriptHandler: ((transcript: string) => boolean) | null = null
 let clearSentTranscriptTimer: number | null = null
+let bargeInAskTimer: number | null = null
+let startMicSeq = 0
 let activeImitationSeq = 0
 
 interface ImitationCaptureBuffer {
@@ -162,6 +164,7 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
     }
     const current = get().micStatus
     if (current === 'active' || current === 'requesting') return
+    const seq = ++startMicSeq
 
     set({
       micStatus: 'requesting',
@@ -175,24 +178,27 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
       // Connect WebSocket first so audio frames stream immediately once mic permission is granted
       wsAdapter.connect({
         onOpen: () => {
+          if (seq !== startMicSeq) return
           set({ wsConnected: true, errorMessage: null })
           wsAdapter.sendAssistantState(readAssistantVoiceContext(get().directBoothMode))
         },
         onClose: () => {
+          if (seq !== startMicSeq) return
           set({ wsConnected: false, isHearingSpeech: false })
         },
         onSpeechStart: () => {
-          if (get().boothInputMuted) return
+          if (seq !== startMicSeq || get().boothInputMuted) return
           const av = useAvatarStore.getState()
           const seraSpeaking = av.mode === 'speaking' || av.stream.status === 'playing'
           if (seraSpeaking && !get().directBoothMode) return
           set({ isHearingSpeech: true, waitingMore: false })
         },
         onPartial: (text) => {
-          if (get().boothInputMuted) return
+          if (seq !== startMicSeq || get().boothInputMuted) return
           set({ liveTranscript: text, isHearingSpeech: true })
         },
         onVerdict: (verdict) => {
+          if (seq !== startMicSeq) return
           if (get().boothInputMuted) {
             set({ isHearingSpeech: false, liveTranscript: '', waitingMore: false })
             return
@@ -246,20 +252,28 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
             // JEV confirmed coherent directed barge-in -> cut Sera cleanly and answer new prompt
             avatar.stopConversation()
             wsAdapter.clearUtterance()
-            window.setTimeout(() => {
-              void useAvatarStore.getState().askSera(prompt)
+            if (bargeInAskTimer !== null) {
+              window.clearTimeout(bargeInAskTimer)
+            }
+            bargeInAskTimer = window.setTimeout(() => {
+              bargeInAskTimer = null
+              if (seq === startMicSeq && !get().musicModePaused) {
+                void useAvatarStore.getState().askSera(prompt)
+              }
             }, 30)
           } else {
             void avatar.askSera(prompt)
           }
         },
         onError: (message) => {
+          if (seq !== startMicSeq) return
           set({ errorMessage: message })
         },
       })
 
       await micAdapter.start(
         (pcm16Buffer) => {
+          if (seq !== startMicSeq) return
           if (imitationCapture) {
             const copy = new Int16Array(pcm16Buffer.slice(0))
             imitationCapture.chunks.push(copy)
@@ -277,9 +291,18 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
           wsAdapter.sendAudioFrame(pcm16Buffer)
         },
         () => {
-          get().stopMic()
+          if (seq === startMicSeq) {
+            get().stopMic()
+          }
         },
       )
+
+      // If stopMic() was called while awaiting getUserMedia/worklet, abort cleanly without leaking state
+      if (seq !== startMicSeq) {
+        micAdapter.stop()
+        wsAdapter.disconnect()
+        return
+      }
 
       // Keep Go + JEV synchronized with Sera's speaking state & direct DJ Booth flag
       if (!avatarUnsubscribe) {
@@ -297,6 +320,7 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
       wsAdapter.sendAssistantState(readAssistantVoiceContext(get().directBoothMode))
       set({ micStatus: 'active', errorMessage: null })
     } catch (err) {
+      if (seq !== startMicSeq) return
       wsAdapter.disconnect()
       micAdapter.stop()
       const domErr = err as DOMException | undefined
@@ -316,6 +340,15 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
   },
 
   stopMic: () => {
+    startMicSeq++
+    if (clearSentTranscriptTimer !== null) {
+      window.clearTimeout(clearSentTranscriptTimer)
+      clearSentTranscriptTimer = null
+    }
+    if (bargeInAskTimer !== null) {
+      window.clearTimeout(bargeInAskTimer)
+      bargeInAskTimer = null
+    }
     if (avatarUnsubscribe) {
       avatarUnsubscribe()
       avatarUnsubscribe = null
@@ -458,6 +491,9 @@ async function runVoiceImitationFlow(personName: string, durationSec: number): P
 
   if (seq !== activeImitationSeq) {
     particleHologram.dismiss()
+    if (pausedMusicForRecording) {
+      resumeMusicAfterImitation()
+    }
     return
   }
 

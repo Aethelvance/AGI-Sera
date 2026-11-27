@@ -52,64 +52,121 @@ export class BrowserPcmMicAdapter {
   private workletNode: AudioWorkletNode | null = null
   private silentGain: GainNode | null = null
   private workletUrl: string | null = null
+  private startSeq = 0
 
   async start(onFrame: (pcm16Buffer: ArrayBuffer) => void, onEnded?: () => void): Promise<void> {
     this.stop()
+    const seq = ++this.startSeq
 
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Tu navegador no soporta captura de micrófono.')
     }
 
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-      },
-      video: false,
-    })
+    let stream: MediaStream | null = null
+    let context: AudioContext | null = null
+    let sourceNode: MediaStreamAudioSourceNode | null = null
+    let workletNode: AudioWorkletNode | null = null
+    let silentGain: GainNode | null = null
+    let workletUrl: string | null = null
 
-    const [track] = stream.getAudioTracks()
-    if (track && onEnded) {
-      track.addEventListener('ended', onEnded)
-    }
-
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-    const context = new AudioCtx()
-    if (context.state === 'suspended') {
-      await context.resume()
-    }
-
-    const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' })
-    const workletUrl = URL.createObjectURL(blob)
-    await context.audioWorklet.addModule(workletUrl)
-
-    const sourceNode = context.createMediaStreamSource(stream)
-    const workletNode = new AudioWorkletNode(context, 'pcm16-downsample-processor')
-    workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-      if (event.data) {
-        onFrame(event.data)
+    const cleanupLocal = () => {
+      if (workletNode) {
+        workletNode.port.onmessage = null
+        workletNode.disconnect()
+      }
+      if (sourceNode) {
+        sourceNode.disconnect()
+      }
+      if (silentGain) {
+        silentGain.disconnect()
+      }
+      if (context) {
+        void context.close()
+      }
+      if (stream) {
+        for (const t of stream.getTracks()) {
+          t.stop()
+        }
+      }
+      if (workletUrl) {
+        URL.revokeObjectURL(workletUrl)
       }
     }
 
-    // Keep audio graph pulled without routing mic back to speakers (zero feedback loop)
-    const silentGain = context.createGain()
-    silentGain.gain.value = 0
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+        video: false,
+      })
+      if (seq !== this.startSeq) {
+        cleanupLocal()
+        return
+      }
 
-    sourceNode.connect(workletNode)
-    workletNode.connect(silentGain)
-    silentGain.connect(context.destination)
+      const [track] = stream.getAudioTracks()
+      if (track && onEnded) {
+        track.addEventListener('ended', () => {
+          if (seq === this.startSeq) {
+            onEnded()
+          }
+        })
+      }
 
-    this.stream = stream
-    this.context = context
-    this.sourceNode = sourceNode
-    this.workletNode = workletNode
-    this.silentGain = silentGain
-    this.workletUrl = workletUrl
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      context = new AudioCtx()
+      if (context.state === 'suspended') {
+        await context.resume()
+      }
+      if (seq !== this.startSeq) {
+        cleanupLocal()
+        return
+      }
+
+      const blob = new Blob([WORKLET_CODE], { type: 'application/javascript' })
+      workletUrl = URL.createObjectURL(blob)
+      await context.audioWorklet.addModule(workletUrl)
+      if (seq !== this.startSeq) {
+        cleanupLocal()
+        return
+      }
+
+      sourceNode = context.createMediaStreamSource(stream)
+      workletNode = new AudioWorkletNode(context, 'pcm16-downsample-processor')
+      workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+        if (seq === this.startSeq && event.data) {
+          onFrame(event.data)
+        }
+      }
+
+      // Keep audio graph pulled without routing mic back to speakers (zero feedback loop)
+      silentGain = context.createGain()
+      silentGain.gain.value = 0
+
+      sourceNode.connect(workletNode)
+      workletNode.connect(silentGain)
+      silentGain.connect(context.destination)
+
+      this.stream = stream
+      this.context = context
+      this.sourceNode = sourceNode
+      this.workletNode = workletNode
+      this.silentGain = silentGain
+      this.workletUrl = workletUrl
+    } catch (err) {
+      cleanupLocal()
+      throw err
+    }
   }
 
   stop(): void {
+    this.startSeq++
     if (this.workletNode) {
       this.workletNode.port.onmessage = null
       this.workletNode.disconnect()

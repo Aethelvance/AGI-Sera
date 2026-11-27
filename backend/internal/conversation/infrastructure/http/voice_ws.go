@@ -112,19 +112,54 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	const wsWriteTimeout = 5 * time.Second
+
 	var browserWriteMu sync.Mutex
 	sendToBrowser := func(payload map[string]any) error {
 		browserWriteMu.Lock()
 		defer browserWriteMu.Unlock()
-		return writeWSJSON(ctx, browserConn, payload)
+		wCtx, wCancel := context.WithTimeout(ctx, wsWriteTimeout)
+		defer wCancel()
+		err := writeWSJSON(wCtx, browserConn, payload)
+		if err != nil {
+			cancel()
+		}
+		return err
 	}
 
 	var sttWriteMu sync.Mutex
 	sendControlToSTT := func(payload map[string]any) error {
 		sttWriteMu.Lock()
 		defer sttWriteMu.Unlock()
-		return writeWSJSON(ctx, sttConn, payload)
+		wCtx, wCancel := context.WithTimeout(ctx, wsWriteTimeout)
+		defer wCancel()
+		err := writeWSJSON(wCtx, sttConn, payload)
+		if err != nil {
+			cancel()
+		}
+		return err
 	}
+
+	// Protocol-level WebSocket Ping keepalive (25s interval, 10s pong timeout):
+	// detects half-open disconnects cleanly WITHOUT interrupting 7s voice imitation or DJ Booth pauses.
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
+				err := browserConn.Ping(pCtx)
+				pCancel()
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 
 	session := &voiceSessionState{}
 
@@ -138,7 +173,9 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 			}
 			if msgType == websocket.MessageBinary {
 				sttWriteMu.Lock()
-				writeErr := sttConn.Write(ctx, websocket.MessageBinary, data)
+				wCtx, wCancel := context.WithTimeout(ctx, wsWriteTimeout)
+				writeErr := sttConn.Write(wCtx, websocket.MessageBinary, data)
+				wCancel()
 				sttWriteMu.Unlock()
 				if writeErr != nil {
 					return
@@ -154,7 +191,9 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 			case "assistant_state":
 				session.update(ctrl.Speaking, ctrl.CurrentUtterance, ctrl.LastMessage, ctrl.DirectBooth)
 			case "clear":
-				_ = sendControlToSTT(map[string]any{"type": "clear"})
+				if err := sendControlToSTT(map[string]any{"type": "clear"}); err != nil {
+					return
+				}
 			}
 		}
 	}()

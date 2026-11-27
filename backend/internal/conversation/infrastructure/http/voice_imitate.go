@@ -3,8 +3,10 @@ package httpadapter
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -26,7 +27,6 @@ const (
 	imitationMinActiveS  = 0.8
 	imitationMinRMS      = 0.010
 	imitationMinWords    = 3
-	maxTmpSessionFiles   = 6
 )
 
 var voiceSlugRe = regexp.MustCompile(`[^a-z0-9]+`)
@@ -107,32 +107,32 @@ func (h *Handler) handleVoiceImitate(w http.ResponseWriter, r *http.Request) {
 	durSec := float64(len(resampled)) / float64(imitationTargetSR)
 	wavBytes := encodeMonoPCM16WAV(resampled, imitationTargetSR)
 
-	// 4. Write ephemeral WAV into /tmp/sera_session_voices/ (never persisted to manifest.json)
+	// 4. Write ephemeral STT scratch WAV (distinct prefix & immediately deleted via defer so Go and Qwen3-TTS never race on the same path)
 	if err := os.MkdirAll(sessionVoicesTmpDir, 0o755); err != nil {
 		log.Printf("[voice-imitate] mkdir error: %v", err)
 		http.Error(w, `{"ok":false,"reason":"tmp_dir_error"}`, http.StatusInternalServerError)
 		return
 	}
+	var randBytes [4]byte
+	_, _ = crand.Read(randBytes[:])
 	slug := slugifyVoiceID(name)
-	voiceID := fmt.Sprintf("imitate_%s_%d", slug, time.Now().Unix()%100000)
-	wavPath := filepath.Join(sessionVoicesTmpDir, voiceID+".wav")
-	if err := os.WriteFile(wavPath, wavBytes, 0o600); err != nil {
+	voiceID := fmt.Sprintf("imitate_%s_%s", slug, hex.EncodeToString(randBytes[:]))
+	sttTmpPath := filepath.Join(sessionVoicesTmpDir, "stt_tmp_"+voiceID+".wav")
+	if err := os.WriteFile(sttTmpPath, wavBytes, 0o600); err != nil {
 		log.Printf("[voice-imitate] write wav error: %v", err)
 		http.Error(w, `{"ok":false,"reason":"write_error"}`, http.StatusInternalServerError)
 		return
 	}
-	pruneOldTmpSessionVoices(sessionVoicesTmpDir, maxTmpSessionFiles)
+	defer os.Remove(sttTmpPath)
 
 	// 5. Transcribe via local STT worker (:8004/api/v1/stt/transcribe-wav)
-	transcript, err := h.transcribeImitationWAV(r.Context(), wavPath)
+	transcript, err := h.transcribeImitationWAV(r.Context(), sttTmpPath)
 	if err != nil {
-		_ = os.Remove(wavPath)
 		log.Printf("[voice-imitate] stt error: %v", err)
 		_ = json.NewEncoder(w).Encode(voiceImitateResponse{OK: false, Reason: "stt_error", Name: name})
 		return
 	}
 	if countRealWords(transcript) < imitationMinWords {
-		_ = os.Remove(wavPath)
 		log.Printf("[voice-imitate] name=%q rejected: too_short_transcript (%q)", name, transcript)
 		_ = json.NewEncoder(w).Encode(voiceImitateResponse{
 			OK:         false,
@@ -146,7 +146,6 @@ func (h *Handler) handleVoiceImitate(w http.ResponseWriter, r *http.Request) {
 	// 6. Hot-register voice in Qwen3-TTS (:8002/voices/register) — warms prompt cache (~200ms, 0 extra VRAM)
 	warmMs, err := h.registerSessionVoiceTTS(r.Context(), voiceID, wavBytes, transcript)
 	if err != nil {
-		_ = os.Remove(wavPath)
 		log.Printf("[voice-imitate] tts register error: %v", err)
 		_ = json.NewEncoder(w).Encode(voiceImitateResponse{OK: false, Reason: "tts_register_error", Name: name})
 		return
@@ -427,34 +426,4 @@ func countRealWords(transcript string) int {
 		}
 	}
 	return count
-}
-
-func pruneOldTmpSessionVoices(dir string, keep int) {
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) <= keep {
-		return
-	}
-	type fileAge struct {
-		path string
-		mod  time.Time
-	}
-	var wavs []fileAge
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".wav") {
-			continue
-		}
-		if info, err := e.Info(); err == nil {
-			wavs = append(wavs, fileAge{
-				path: filepath.Join(dir, e.Name()),
-				mod:  info.ModTime(),
-			})
-		}
-	}
-	if len(wavs) <= keep {
-		return
-	}
-	sort.Slice(wavs, func(i, j int) bool { return wavs[i].mod.Before(wavs[j].mod) })
-	for i := 0; i < len(wavs)-keep; i++ {
-		_ = os.Remove(wavs[i].path)
-	}
 }

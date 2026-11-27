@@ -46,6 +46,17 @@ func (r *JSONLibraryRepository) DataDir() string {
 }
 
 func (r *JSONLibraryRepository) load() error {
+	// Sweep orphaned temp directories/files left behind by abrupt restarts or killed downloads
+	if entries, dirErr := os.ReadDir(r.dir); dirErr == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if (e.IsDir() && strings.HasPrefix(name, ".sera-dl-")) ||
+				(!e.IsDir() && (strings.HasSuffix(name, ".tmp.m4a") || strings.HasSuffix(name, ".tmp"))) {
+				_ = os.RemoveAll(filepath.Join(r.dir, name))
+			}
+		}
+	}
+
 	raw, err := os.ReadFile(r.metaPath)
 	if errors.Is(err, os.ErrNotExist) {
 		r.tracks = []domain.Track{}
@@ -192,6 +203,7 @@ func (r *JSONLibraryRepository) Delete(_ context.Context, id string) error {
 	if p, err := r.AudioPath(removed.FileName); err == nil {
 		_ = os.Remove(p)
 	}
+	_ = os.Remove(r.lyricsPath(removed.ID))
 	return nil
 }
 

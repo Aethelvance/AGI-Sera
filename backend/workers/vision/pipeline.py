@@ -91,8 +91,10 @@ class VisionPipeline:
         self._loader_thread.start()
 
     def stop(self) -> None:
-        if self._mp_tracker:
-            self._mp_tracker.close()
+        with self._infer_lock:
+            if self._mp_tracker:
+                self._mp_tracker.close()
+                self._mp_tracker = None
 
     def _load_models(self) -> None:
         try:
@@ -145,15 +147,17 @@ class VisionPipeline:
             self._last_seg_res = ClothesSegResult()
             self._last_seg_ts = 0.0
             self._last_gender_ts = 0.0
-            self._last_frame_ts = 0.0
-            self._fps_ema = 0.0
-            fresh = self._idle_state("ready" if self._models_ready else "loading")
             with self._state_lock:
+                self._last_frame_ts = 0.0
+                self._fps_ema = 0.0
+                fresh = self._idle_state("ready" if self._models_ready else "loading")
                 self._latest_state = fresh
             return fresh
 
     def analyze_jpeg(self, jpeg_bytes: bytes) -> dict[str, object]:
-        if not self._models_ready:
+        with self._state_lock:
+            ready = self._models_ready
+        if not ready:
             return self.get_state()
 
         arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
@@ -166,13 +170,14 @@ class VisionPipeline:
 
         with self._infer_lock:
             now = time.monotonic()
-            if self._last_frame_ts > 0.0:
-                dt = max(1e-3, now - self._last_frame_ts)
-                inst_fps = min(60.0, 1.0 / dt)
-                self._fps_ema = (
-                    inst_fps if self._fps_ema == 0.0 else (self._fps_ema * 0.75 + inst_fps * 0.25)
-                )
-            self._last_frame_ts = now
+            with self._state_lock:
+                if self._last_frame_ts > 0.0:
+                    dt = max(1e-3, now - self._last_frame_ts)
+                    inst_fps = min(60.0, 1.0 / dt)
+                    self._fps_ema = (
+                        inst_fps if self._fps_ema == 0.0 else (self._fps_ema * 0.75 + inst_fps * 0.25)
+                    )
+                self._last_frame_ts = now
 
             mp_res = self._mp_tracker.process(frame_rgb) if self._mp_tracker else MediaPipeFrameResult()
             person_visible = mp_res.face_box is not None or len(mp_res.hands) > 0

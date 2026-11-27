@@ -270,17 +270,21 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           gapMs,
           {
             onThinking: () => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               if (get().stream.status !== 'playing') {
                 set({ mode: 'thinking' })
               }
             },
             onAction: (action) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               dispatchSeraClientAction(action)
             },
             onSentencePreview: (text) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               set({ previewSubtitle: text })
             },
             onComplete: (fullText, mood) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               const updatedHistory: ConversationMessage[] = [
                 ...previousHistory,
                 { role: 'user' as const, text: prompt },
@@ -290,15 +294,26 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
               set({
                 history: updatedHistory,
                 isRequesting: false,
-                mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+                mode:
+                  get().stream.status === 'playing'
+                    ? 'speaking'
+                    : get().voiceImitationPhase === 'cloning'
+                      ? 'thinking'
+                      : 'idle',
                 ...(mood ? { sessionMood: mood } : {}),
               })
             },
             onError: (message) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               set({
                 errorMessage: message,
                 isRequesting: false,
-                mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+                mode:
+                  get().stream.status === 'playing'
+                    ? 'speaking'
+                    : get().voiceImitationPhase === 'cloning'
+                      ? 'thinking'
+                      : 'idle',
               })
             },
           },
@@ -323,7 +338,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           })(),
         )
       } catch (error) {
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted || activeAbortController !== controller) {
           return
         }
         const message =
@@ -331,17 +346,22 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
         set({
           errorMessage: message,
           isRequesting: false,
-          mode: 'idle',
+          mode: get().voiceImitationPhase === 'cloning' ? 'thinking' : 'idle',
         })
       } finally {
         if (activeAbortController === controller) {
           activeAbortController = null
-        }
-        if (get().isRequesting) {
-          set({
-            isRequesting: false,
-            mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
-          })
+          if (get().isRequesting) {
+            set({
+              isRequesting: false,
+              mode:
+                get().stream.status === 'playing'
+                  ? 'speaking'
+                  : get().voiceImitationPhase === 'cloning'
+                    ? 'thinking'
+                    : 'idle',
+            })
+          }
         }
       }
     },
@@ -351,6 +371,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
       const isVoiceReveal =
         trigger === 'voice_imitation_ready' || trigger === 'voice_imitation_failed'
       if (
+        activeAbortController !== null ||
         current.isRequesting ||
         current.stream.status === 'playing' ||
         (!isVoiceReveal && current.mode !== 'idle')
@@ -399,17 +420,21 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           gapMs,
           {
             onThinking: () => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               if (get().stream.status !== 'playing') {
                 set({ mode: 'thinking' })
               }
             },
             onAction: (action) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               dispatchSeraClientAction(action)
             },
             onSentencePreview: (text) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               set({ previewSubtitle: text })
             },
             onComplete: (fullText, mood) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               const updatedHistory: ConversationMessage[] = [
                 ...previousHistory,
                 ...(fullText ? [{ role: 'assistant' as const, text: fullText }] : []),
@@ -418,14 +443,25 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
               set({
                 history: updatedHistory,
                 isRequesting: false,
-                mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+                mode:
+                  get().stream.status === 'playing'
+                    ? 'speaking'
+                    : get().voiceImitationPhase === 'cloning'
+                      ? 'thinking'
+                      : 'idle',
                 ...(mood ? { sessionMood: mood } : {}),
               })
             },
             onError: () => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               set({
                 isRequesting: false,
-                mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+                mode:
+                  get().stream.status === 'playing'
+                    ? 'speaking'
+                    : get().voiceImitationPhase === 'cloning'
+                      ? 'thinking'
+                      : 'idle',
               })
             },
           },
@@ -433,7 +469,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           trigger,
           undefined,
           undefined,
-          useGameStore.getState().lastPlayerName || undefined,
+          useGameStore.getState().lastPlayerName || current.imitatedVoiceName || undefined,
           extras,
         )
       } catch {
@@ -441,12 +477,17 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
       } finally {
         if (activeAbortController === controller) {
           activeAbortController = null
-        }
-        if (get().isRequesting) {
-          set({
-            isRequesting: false,
-            mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
-          })
+          if (get().isRequesting) {
+            set({
+              isRequesting: false,
+              mode:
+                get().stream.status === 'playing'
+                  ? 'speaking'
+                  : get().voiceImitationPhase === 'cloning'
+                    ? 'thinking'
+                    : 'idle',
+            })
+          }
         }
       }
     },
@@ -476,14 +517,17 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           gapMs,
           {
             onThinking: () => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               if (get().stream.status !== 'playing') {
                 set({ mode: 'thinking' })
               }
             },
             onSentencePreview: (text) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               set({ previewSubtitle: text })
             },
             onComplete: (fullText, mood) => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               const updatedHistory: ConversationMessage[] = [
                 ...previousHistory,
                 ...(fullText ? [{ role: 'assistant' as const, text: fullText }] : []),
@@ -497,6 +541,7 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
               })
             },
             onError: () => {
+              if (controller.signal.aborted || activeAbortController !== controller) return
               set({
                 isRequesting: false,
                 mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
@@ -523,12 +568,12 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
       } finally {
         if (activeAbortController === controller) {
           activeAbortController = null
-        }
-        if (get().isRequesting) {
-          set({
-            isRequesting: false,
-            mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
-          })
+          if (get().isRequesting) {
+            set({
+              isRequesting: false,
+              mode: get().stream.status === 'playing' ? 'speaking' : 'idle',
+            })
+          }
         }
       }
     },

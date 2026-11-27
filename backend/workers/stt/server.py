@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import statistics
+import threading
 import time
 import unicodedata
 
@@ -84,6 +85,9 @@ class STTEngine:
         self.device = "cuda"
         self.model: WhisperModel | None = None
         self._transcribe_lock = asyncio.Lock()
+        # OS-level thread mutex around WhisperModel (num_workers=1) so CancelledError on an awaited
+        # coroutine can NEVER allow a second thread to enter self.model.transcribe() concurrently.
+        self._model_lock = threading.Lock()
 
     def load(self) -> None:
         MODELS_DIR.mkdir(parents=True, exist_ok=True)
@@ -119,21 +123,22 @@ class STTEngine:
             return ""
         # Prepend 200ms silence pad so Whisper's mel encoder never swallows the very first word
         padded = np.concatenate([LEAD_PAD, audio_f32, TRAIL_PAD])
-        segments, _info = self.model.transcribe(
-            padded,
-            language=STT_LANGUAGE,
-            initial_prompt=STT_INITIAL_PROMPT or None,
-            hotwords=STT_HOTWORDS or None,
-            beam_size=2 if is_final else 1,
-            best_of=1,
-            temperature=0.0,
-            condition_on_previous_text=False,
-            no_speech_threshold=0.62,
-            log_prob_threshold=-1.0,
-            compression_ratio_threshold=2.2,
-            vad_filter=False,
-        )
-        parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
+        with self._model_lock:
+            segments, _info = self.model.transcribe(
+                padded,
+                language=STT_LANGUAGE,
+                initial_prompt=STT_INITIAL_PROMPT or None,
+                hotwords=STT_HOTWORDS or None,
+                beam_size=2 if is_final else 1,
+                best_of=1,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.62,
+                log_prob_threshold=-1.0,
+                compression_ratio_threshold=2.2,
+                vad_filter=False,
+            )
+            parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
         return " ".join(parts).strip()
 
     async def transcribe(self, audio_f32: np.ndarray, is_final: bool) -> str:
@@ -145,24 +150,25 @@ class STTEngine:
         if not self.ready or self.model is None or audio_f32.size < int(SAMPLE_RATE * 0.35):
             return ""
         padded = np.concatenate([LEAD_PAD, audio_f32, TRAIL_PAD])
-        segments, _info = self.model.transcribe(
-            padded,
-            language=(language or STT_LANGUAGE or None),
-            beam_size=2,
-            best_of=1,
-            temperature=0.0,
-            condition_on_previous_text=False,
-            no_speech_threshold=0.58,
-            log_prob_threshold=-0.95,
-            compression_ratio_threshold=2.2,
-            vad_filter=True,
-        )
-        parts: list[str] = []
-        for seg in segments:
-            seg_txt = (seg.text or "").strip()
-            if not seg_txt or _is_whisper_hallucination(seg_txt):
-                continue
-            parts.append(seg_txt)
+        with self._model_lock:
+            segments, _info = self.model.transcribe(
+                padded,
+                language=(language or STT_LANGUAGE or None),
+                beam_size=2,
+                best_of=1,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.58,
+                log_prob_threshold=-0.95,
+                compression_ratio_threshold=2.2,
+                vad_filter=True,
+            )
+            parts: list[str] = []
+            for seg in segments:
+                seg_txt = (seg.text or "").strip()
+                if not seg_txt or _is_whisper_hallucination(seg_txt):
+                    continue
+                parts.append(seg_txt)
         return " ".join(parts).strip()
 
     async def transcribe_wav_file(self, audio_path: str, language: str | None = None) -> dict:
@@ -185,52 +191,53 @@ class STTEngine:
     def _align_window_sync(self, audio_f32: np.ndarray, offset_s: float, language: str | None) -> tuple[list[dict], str]:
         if not self.ready or self.model is None or audio_f32.size < int(SAMPLE_RATE * 0.4):
             return [], ""
-        segments, info = self.model.transcribe(
-            audio_f32,
-            language=language or None,
-            beam_size=1,
-            best_of=1,
-            temperature=0.0,
-            condition_on_previous_text=False,
-            word_timestamps=True,
-            vad_filter=True,
-            no_speech_threshold=0.55,
-            log_prob_threshold=-0.85,
-            compression_ratio_threshold=2.1,
-        )
-        words: list[dict] = []
-        for seg in segments:
-            no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
-            avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
-            comp_ratio = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
-            seg_txt = (seg.text or "").strip()
-            if no_speech > 0.45 or avg_logprob < -0.78 or comp_ratio > 2.1:
-                continue
-            if _is_whisper_hallucination(seg_txt):
-                continue
-
-            if not seg.words:
-                if seg_txt:
-                    words.append(
-                        {
-                            "text": seg_txt,
-                            "start_ms": max(0, int((offset_s + seg.start) * 1000)),
-                            "end_ms": max(0, int((offset_s + seg.end) * 1000)),
-                        }
-                    )
-                continue
-            seg_words: list[dict] = []
-            for w in seg.words:
-                txt = (w.word or "").strip()
-                prob = float(getattr(w, "probability", 1.0) or 1.0)
-                if not txt or prob < 0.22:
+        with self._model_lock:
+            segments, info = self.model.transcribe(
+                audio_f32,
+                language=language or None,
+                beam_size=1,
+                best_of=1,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                word_timestamps=True,
+                vad_filter=True,
+                no_speech_threshold=0.55,
+                log_prob_threshold=-0.85,
+                compression_ratio_threshold=2.1,
+            )
+            words: list[dict] = []
+            for seg in segments:
+                no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+                avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
+                comp_ratio = float(getattr(seg, "compression_ratio", 1.0) or 1.0)
+                seg_txt = (seg.text or "").strip()
+                if no_speech > 0.45 or avg_logprob < -0.78 or comp_ratio > 2.1:
                     continue
-                s_ms = max(0, int((offset_s + w.start) * 1000))
-                e_ms = max(s_ms + 80, int((offset_s + w.end) * 1000))
-                seg_words.append({"text": txt, "start_ms": s_ms, "end_ms": e_ms})
-            if seg_words and not _is_whisper_hallucination(" ".join(w["text"] for w in seg_words)):
-                words.extend(seg_words)
-        detected_lang = getattr(info, "language", "") or ""
+                if _is_whisper_hallucination(seg_txt):
+                    continue
+
+                if not seg.words:
+                    if seg_txt:
+                        words.append(
+                            {
+                                "text": seg_txt,
+                                "start_ms": max(0, int((offset_s + seg.start) * 1000)),
+                                "end_ms": max(0, int((offset_s + seg.end) * 1000)),
+                            }
+                        )
+                    continue
+                seg_words: list[dict] = []
+                for w in seg.words:
+                    txt = (w.word or "").strip()
+                    prob = float(getattr(w, "probability", 1.0) or 1.0)
+                    if not txt or prob < 0.22:
+                        continue
+                    s_ms = max(0, int((offset_s + w.start) * 1000))
+                    e_ms = max(s_ms + 80, int((offset_s + w.end) * 1000))
+                    seg_words.append({"text": txt, "start_ms": s_ms, "end_ms": e_ms})
+                if seg_words and not _is_whisper_hallucination(" ".join(w["text"] for w in seg_words)):
+                    words.extend(seg_words)
+            detected_lang = getattr(info, "language", "") or ""
         return words, detected_lang
 
     async def _decode_audio_16k(self, audio_path: str) -> tuple[np.ndarray, int]:
@@ -935,10 +942,12 @@ async def ws_transcribe(ws: WebSocket):
                 continue
 
             raw_bytes = message.get("bytes")
-            if not raw_bytes:
+            if not raw_bytes or len(raw_bytes) < 2:
                 continue
 
-            pcm16 = np.frombuffer(raw_bytes, dtype=np.int16)
+            # Guard against odd-byte binary WS frames crashing np.frombuffer(..., int16)
+            even_len = len(raw_bytes) & ~1
+            pcm16 = np.frombuffer(raw_bytes[:even_len], dtype=np.int16)
             if pcm16.size == 0:
                 continue
 
@@ -998,16 +1007,17 @@ async def ws_transcribe(ws: WebSocket):
                     else:
                         silence_streak += 1
 
-                    # Emit live partial transcripts while speaking
+                    # Emit live partial transcripts while speaking (update last_partial_ts AFTER
+                    # inference finishes so slow GPU turns can never spiral into 31x/sec partials!)
                     if (
                         active_speech_frames >= MIN_ACTIVE_FRAMES
                         and speech_samples >= MIN_PARTIAL_SAMPLES
                         and (now - last_partial_ts) >= PARTIAL_INTERVAL_S
                         and silence_streak < END_SILENCE_FRAMES
                     ):
-                        last_partial_ts = now
                         buf = np.concatenate(speech_chunks)
                         partial = combine_text(await engine.transcribe(buf, is_final=False))
+                        last_partial_ts = time.monotonic()
                         if partial and partial != last_partial_text:
                             last_partial_text = partial
                             await ws.send_json(

@@ -482,10 +482,28 @@ def _release_cuda() -> None:
         pass
 
 
+def _sweep_stale_vocal_tmps(max_age_sec: float = 600.0) -> None:
+    """Clean orphaned /tmp/sera_vocals_* dirs left behind by SIGKILL timeouts so tmpfs RAM never fills."""
+    import shutil
+    import time as _time
+
+    tmp_root = Path(tempfile.gettempdir())
+    cutoff = _time.time() - max_age_sec
+    for entry in tmp_root.glob("sera_vocals_*"):
+        if not entry.is_dir():
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def separate_vocals_16k(audio_path: Path, model_cache_dir: Path) -> tuple[np.ndarray, int]:
     """Run HTDemucs (fallback BS-RoFormer) single-stem vocal extraction and immediately release VRAM."""
     from audio_separator.separator import Separator
 
+    _sweep_stale_vocal_tmps()
     model_cache_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="sera_vocals_") as tmp:
@@ -516,9 +534,16 @@ def separate_vocals_16k(audio_path: Path, model_cache_dir: Path) -> tuple[np.nda
                 sep.load_model(model_filename=model_name)
                 return sep.separate(str(src_for_sep))
 
+            out_files: list[str] | None = None
+            primary_failed = False
             try:
                 out_files = run_model(DEFAULT_SEPARATION_MODEL)
             except Exception:
+                primary_failed = True
+
+            # IMPORTANT: run fallback OUTSIDE the `except:` block so Python drops __traceback__
+            # and releases all HTDemucs CUDA tensors before loading BS-RoFormer!
+            if primary_failed or not out_files:
                 sep = None
                 _release_cuda()
                 out_files = run_model(FALLBACK_SEPARATION_MODEL)
