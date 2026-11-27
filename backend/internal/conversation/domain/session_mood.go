@@ -404,6 +404,26 @@ func (e *SessionMoodEngine) Snapshot(now time.Time) SessionMoodSnapshot {
 	return e.snapshotLocked()
 }
 
+// Reset clears short-term session memories and restores baseline homeostatic mood for a fresh visitor/boot.
+func (e *SessionMoodEngine) Reset(now time.Time) SessionMoodSnapshot {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.pique = basePique
+	e.humor = baseHumor
+	e.curiosidad = baseCuriosidad
+	e.aburrimiento = baseAburrimiento
+	e.cercania = baseCercania
+	e.memories = nil
+	e.lastEmotion = nil
+	e.lastEmotionAt = time.Time{}
+	e.lastTickAt = now
+	e.lastInteractionAt = now
+	return e.snapshotLocked()
+}
+
 func (e *SessionMoodEngine) snapshotLocked() SessionMoodSnapshot {
 	diffBoost := clamp01((e.pique - 0.30) / 0.65)
 	tone := resolveDominantTone(e.pique, e.humor, e.curiosidad, e.aburrimiento, e.cercania)

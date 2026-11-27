@@ -571,6 +571,10 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 	var moodSnap domain.SessionMoodSnapshot
 	if uc.mood != nil {
 		switch {
+		case trigger == "boot_greeting":
+			// Fresh boot / F5 reload for a new visitor: clear previous person's short-term memories
+			// while keeping persistent leaderboard & music library intact.
+			moodSnap = uc.mood.Reset(now)
 		case trigger == "game_over" && input.GameResult != nil:
 			moodSnap = uc.mood.RecordGameOver(now, *input.GameResult)
 		case trigger == "game_callout" && input.GameCallout != nil:
