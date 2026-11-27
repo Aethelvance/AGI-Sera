@@ -17,6 +17,9 @@ uniform float uBaseSize;
 uniform float uGameBlend;
 uniform float uPartyBlend;
 uniform float uPartyExit;
+uniform vec3 uAlbumPrimary;
+uniform vec3 uAlbumAccent;
+uniform float uAlbumPaletteBlend;
 
 uniform float uVoiceLevel;
 uniform float uVoiceLow;
@@ -269,15 +272,18 @@ void main() {
   vGameAlpha = aGameMeta.y;
   vGameBlend = smoothGame;
 
-  // Dynamic 3D Party Aurora palette (electric cyan, magenta, violet, solar gold) flowing with beat
+  // Dynamic 3D Party Aurora palette (blends toward the active album's real dominant colors!)
   float auroraPhase =
     dot(cloudPos, vec3(0.75, 0.95, 0.55)) +
     uTime * (1.25 + uVoiceMid * 1.4) +
     aSeed.x * 0.55;
   vec3 neonWave = 0.55 + 0.48 * cos(auroraPhase + vec3(0.0, 2.094, 4.188));
+  float palMix = 0.5 + 0.5 * sin(auroraPhase * 0.85);
+  vec3 albumWave = mix(uAlbumPrimary, uAlbumAccent, palMix);
+  vec3 blendedParty = mix(neonWave, albumWave, clamp(uAlbumPaletteBlend, 0.0, 0.78));
   // Boost vibrant neon saturation and shift cleanly toward white during 🙌 exit hold
-  neonWave = pow(clamp(neonWave, 0.0, 1.0), vec3(0.82)) * (1.15 + uVoiceLow * 0.45 + uVoiceHigh * 0.35);
-  vPartyColor = mix(neonWave, vec3(1.25), clamp(uPartyExit, 0.0, 1.0));
+  blendedParty = pow(clamp(blendedParty, 0.0, 1.0), vec3(0.82)) * (1.15 + uVoiceLow * 0.45 + uVoiceHigh * 0.35);
+  vPartyColor = mix(blendedParty, vec3(1.25), clamp(uPartyExit, 0.0, 1.0));
   vPartyBlend = clamp(uPartyBlend, 0.0, 1.0);
 
   vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);

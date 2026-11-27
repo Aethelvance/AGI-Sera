@@ -92,6 +92,8 @@ export interface ProactiveContextExtras {
   readonly gameCallout?: GameCalloutPayload
   readonly djContext?: DJContextPayload
   readonly facialExpression?: FacialExpressionPayload
+  readonly voice?: string
+  readonly imitatedVoiceName?: string
 }
 
 export interface LiveGameContext {
@@ -125,6 +127,8 @@ export type ProactiveTrigger =
   | 'dj_listen_prompt'
   | 'dj_banter'
   | 'dj_skip_rescue'
+  | 'voice_imitation_ready'
+  | 'voice_imitation_failed'
 
 export interface ConversationPort {
   ask(

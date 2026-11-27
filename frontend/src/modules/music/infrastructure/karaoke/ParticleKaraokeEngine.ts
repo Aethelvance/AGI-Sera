@@ -289,6 +289,49 @@ export class ParticleKaraokeEngine {
     return this.findUpcomingLineIndex(nowMs, lineIdx) >= 0
   }
 
+  /**
+   * Returns true during song intros, long instrumental solos/breaks (>= 4.5s without vocals),
+   * outros, or tracks without synced lyrics so the 3D Particle Album Art can own the swarm
+   * and morph directly into/out of Karaoke with zero flicker.
+   */
+  shouldShowAlbumArtAt(songTimeMs: number): boolean {
+    if (!this.lyrics || this.lyrics.lines.length === 0) {
+      return true
+    }
+    const lines = this.lyrics.lines
+    const nowMs = songTimeMs + (this.lyrics.offset_ms ?? 0)
+    if (this.findLineIndex(nowMs) >= 0) {
+      return false
+    }
+
+    // Intro before first vocal line (leave 1.4s lead so Album Art melts straight into verse 1)
+    const first = lines[0]
+    if (nowMs < first.start_ms - 1400) {
+      return true
+    }
+
+    let prevEndMs = -1
+    let nextStartMs = -1
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i]
+      if (ln.end_ms <= nowMs) {
+        prevEndMs = Math.max(prevEndMs, ln.end_ms)
+      } else if (ln.start_ms > nowMs) {
+        nextStartMs = ln.start_ms
+        break
+      }
+    }
+
+    // Song outro after the final vocal line finishes
+    if (nextStartMs < 0) {
+      return prevEndMs >= 0 && nowMs >= prevEndMs + 900
+    }
+
+    // Long instrumental bridge / solo (>= 4.5s silent vocal span)
+    const gapMs = nextStartMs - Math.max(0, prevEndMs)
+    return gapMs >= 4500 && nowMs >= prevEndMs + 750 && nowMs <= nextStartMs - 1400
+  }
+
   getVisualBlend(): number {
     return this.visualBlend
   }

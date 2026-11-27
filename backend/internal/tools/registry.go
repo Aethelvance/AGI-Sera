@@ -14,14 +14,16 @@ import (
 )
 
 const (
-	ToolStartSwarmGame = "start_swarm_game"
-	ToolStopSwarmGame  = "stop_swarm_game"
-	ToolGetLeaderboard = "get_leaderboard"
-	ToolPlayMusic      = "play_music"
-	ToolCurateDJSet    = "curate_dj_set"
-	ToolControlMusic   = "control_music"
-	ToolListMusic      = "list_music"
-	ToolControlCamera  = "control_camera"
+	ToolStartSwarmGame      = "start_swarm_game"
+	ToolStopSwarmGame       = "stop_swarm_game"
+	ToolGetLeaderboard      = "get_leaderboard"
+	ToolPlayMusic           = "play_music"
+	ToolCurateDJSet         = "curate_dj_set"
+	ToolControlMusic        = "control_music"
+	ToolListMusic           = "list_music"
+	ToolControlCamera       = "control_camera"
+	ToolStartVoiceImitation = "start_voice_imitation"
+	ToolResetVoice          = "reset_voice"
 )
 
 // Registry implements convdomain.ToolExecutorPort with Sera's interactive arcade and music tools.
@@ -201,6 +203,28 @@ func (r *Registry) Definitions() []convdomain.ToolDefinition {
 				"required": []string{"action"},
 			},
 		},
+		{
+			Name:        ToolStartVoiceImitation,
+			Description: "Prepara la cuenta regresiva 3D en partículas de 7 segundos para grabar la voz de la persona y clonarla temporalmente en sesión. OBLIGATORIO: antes de llamar esta herramienta debes saber el nombre real de la persona a imitar (nunca inventes uno). Al llamarla, dile al usuario que apenas empiece la cuenta regresiva hable durante 7 segundos para que puedas imitar su voz.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type":        "string",
+						"description": "Nombre o apodo real de la persona cuya voz vas a imitar (ej. 'Carlos', 'Sofía').",
+					},
+				},
+				"required": []string{"name"},
+			},
+		},
+		{
+			Name:        ToolResetVoice,
+			Description: "Restaura inmediatamente la voz normal original de Sera dejando de imitar la voz temporal activa.",
+			Parameters: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
 	}
 }
 
@@ -222,6 +246,10 @@ func (r *Registry) Execute(ctx context.Context, call convdomain.ToolCall) (convd
 		return r.execListMusic(ctx, call)
 	case ToolControlCamera:
 		return r.execControlCamera(call)
+	case ToolStartVoiceImitation:
+		return r.execStartVoiceImitation(call)
+	case ToolResetVoice:
+		return r.execResetVoice(call)
 	default:
 		return convdomain.ToolExecutionResult{
 			ToolCallID: call.ID,
@@ -695,6 +723,55 @@ func (r *Registry) execControlCamera(call convdomain.ToolCall) (convdomain.ToolE
 			Payload: map[string]any{
 				"action": action,
 			},
+		},
+	}, nil
+}
+
+func (r *Registry) execStartVoiceImitation(call convdomain.ToolCall) (convdomain.ToolExecutionResult, error) {
+	var args struct {
+		Name string `json:"name"`
+	}
+	if strings.TrimSpace(call.ArgumentsJSON) != "" {
+		_ = json.Unmarshal([]byte(call.ArgumentsJSON), &args)
+	}
+	cleanName, err := lbdomain.SanitizePlayerName(args.Name)
+	if err != nil {
+		return convdomain.ToolExecutionResult{
+			ToolCallID: call.ID,
+			Name:       call.Name,
+			OutputJSON: `{"ok":false,"error":"Falta el nombre real de la persona a imitar. Pregúntaselo primero antes de iniciar la grabación."}`,
+		}, nil
+	}
+
+	output, _ := json.Marshal(map[string]any{
+		"ok":          true,
+		"armed":       true,
+		"name":        cleanName,
+		"durationSec": 7,
+		"instruction": "Cuando termines de hablar esta frase, tus partículas mostrarán automáticamente la cuenta regresiva de 7 segundos y grabarán su voz. Dile ahora con chispa que cuando empiece la cuenta regresiva hable seguido durante 7 segundos para que puedas imitar su voz.",
+	})
+	return convdomain.ToolExecutionResult{
+		ToolCallID: call.ID,
+		Name:       call.Name,
+		OutputJSON: string(output),
+		ClientAction: &convdomain.ClientAction{
+			Type: "voice_imitation_start",
+			Payload: map[string]any{
+				"name":        cleanName,
+				"durationSec": 7,
+			},
+		},
+	}, nil
+}
+
+func (r *Registry) execResetVoice(call convdomain.ToolCall) (convdomain.ToolExecutionResult, error) {
+	return convdomain.ToolExecutionResult{
+		ToolCallID: call.ID,
+		Name:       call.Name,
+		OutputJSON: `{"ok":true,"restored":true,"message":"Tu voz normal original ya fue restaurada para esta misma respuesta."}`,
+		ClientAction: &convdomain.ClientAction{
+			Type:    "voice_imitation_reset",
+			Payload: map[string]any{},
 		},
 	}, nil
 }

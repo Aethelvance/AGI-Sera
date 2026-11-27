@@ -36,12 +36,13 @@ func (c *Client) RouteGameIntent(
 	}
 
 	state := map[string]any{
-		"user_message":           truncate(input.UserMessage, 280),
-		"last_assistant_message": truncate(input.LastAssistantMessage, 280),
-		"recent_turns":           recent,
-		"known_player_name":      truncate(input.KnownPlayerName, 40),
-		"game_currently_active":  input.GameCurrentlyActive,
-		"active_game_id":         input.ActiveGameID,
+		"user_message":               truncate(input.UserMessage, 280),
+		"last_assistant_message":     truncate(input.LastAssistantMessage, 280),
+		"recent_turns":               recent,
+		"known_player_name":          truncate(input.KnownPlayerName, 40),
+		"game_currently_active":      input.GameCurrentlyActive,
+		"active_game_id":             input.ActiveGameID,
+		"active_imitated_voice_name": truncate(input.ActiveImitatedVoiceName, 40),
 	}
 
 	questions := map[string]questionDef{
@@ -79,10 +80,10 @@ func (c *Client) RouteGameIntent(
 		},
 		"wants_to_check_leaderboard": {
 			Type:         "noul",
-			Instructions: "Judge whether the user is asking to see or hear about the game leaderboard, top players, scores, or high score record.",
+			Instructions: "Judge whether the user is asking to see or hear about the game leaderboard, top players, scores, or high score record of any of Sera's games (Naves, Pong, Tank 1990). When `game_currently_active` is false, questions like 'cuál es el puntaje de Tank', 'muéstrame los puntajes', 'quién va primero' are TRUE.",
 			Criteria: map[string]string{
-				"true":  "Asks about ranking, tabla de clasificación, récord, mejores puntajes, or who is in first place.",
-				"false": "Not asking about leaderboard standings or records.",
+				"true":  "Asks about ranking, tabla de clasificación, récord, puntaje(s) de un juego (e.g. 'cuál es el puntaje de Tank'), mejores puntajes, or who is in first place.",
+				"false": "Not asking about leaderboard standings, game scores, or records.",
 			},
 		},
 		"wants_music_control": {
@@ -101,6 +102,33 @@ func (c *Client) RouteGameIntent(
 				"false": "Simply asks what Sera sees ('qué tengo en la mano', 'qué color es mi camisa') or normal conversation without requesting camera window/power control.",
 			},
 		},
+		"wants_voice_imitation": {
+			Type:         "noul",
+			Instructions: "Judge across `user_message`, `last_assistant_message`, and `recent_turns` whether the user wants Sera to imitate or clone their voice or another person's voice right now (including slight Spanish ASR phonetic errors like 'imitate vos', 'invita mi voz', 'imítame', 'habla como yo', 'clona mi voz', OR answering with a person's name right after Sera asked who/what name to imitate). Casual chat or asking Sera to stop imitating is FALSE.",
+			Criteria: map[string]string{
+				"true":  "User asks Sera to imitate/clone a voice (e.g. 'imita mi voz', 'imítame', 'imitate vos', 'clona mi voz', 'habla como yo', 'imita a Carlos') OR replies with a name right after Sera asked who or what name to imitate (e.g. 'A mí mismo, Luis', 'Carlos').",
+				"false": "Normal chat, games, music, or asking Sera to return to her normal voice.",
+			},
+		},
+		"has_imitation_name": {
+			Type:         "noul",
+			Instructions: "Looking across `user_message` and `recent_turns` (ignoring older unrelated `known_player_name`), judge whether the user has explicitly provided a real person's name or nickname for the voice imitation request (e.g. 'Luis', 'A mí mismo, Luis', 'Carlos', 'imita a Sofía', or gave their name in the previous turn while asking to be imitated).",
+			Criteria: map[string]string{
+				"true":  "A real name or nickname for the person to imitate appears in `user_message` or recent voice-imitation turns in `recent_turns`.",
+				"false": "No name or nickname was given yet (e.g. user only said 'imita mi voz' or 'imítame Sera').",
+			},
+		},
+	}
+
+	if input.ActiveImitatedVoiceName != "" {
+		questions["wants_voice_reset"] = questionDef{
+			Type:         "noul",
+			Instructions: "Sera is currently speaking with the temporary cloned voice of `active_imitated_voice_name`. Judge ONLY whether the user is asking or confirming to switch back to Sera's normal voice right now (e.g. 'vuelve a tu voz normal', 'deja de imitarme', 'habla normal', OR saying 'sí/porfa/dale' directly after Sera asked if she should go back to her normal voice). Asking Sera to say a poem, keep chatting, or saying 'quédate así' / 'sigue así' is FALSE.",
+			Criteria: map[string]string{
+				"true":  "Explicitly requests Sera's normal voice back, asks her to stop imitating, or says yes/porfa right after Sera asked whether to return to her normal voice.",
+				"false": "Normal chat, asking for a poem/joke/song/game with the imitated voice, or telling Sera to stay with the imitated voice ('quédate así', 'sigue hablando así').",
+			},
+		}
 	}
 
 	if input.GameCurrentlyActive {
@@ -177,6 +205,9 @@ func (c *Client) RouteGameIntent(
 	lb, ok5 := readNoul(parsed.Answers["wants_to_check_leaderboard"])
 	musicVal, okMusic := readNoul(parsed.Answers["wants_music_control"])
 	cameraVal, okCam := readNoul(parsed.Answers["wants_camera_control"])
+	voiceImitVal, okVoiceImit := readNoul(parsed.Answers["wants_voice_imitation"])
+	voiceNameVal, okVoiceName := readNoul(parsed.Answers["has_imitation_name"])
+	voiceResetVal, okVoiceReset := readNoul(parsed.Answers["wants_voice_reset"])
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		return convdomain.GameRouteVerdict{
 			Source:    "error:MalformedVerdict",
@@ -189,6 +220,15 @@ func (c *Client) RouteGameIntent(
 	}
 	if !okCam {
 		cameraVal = 0
+	}
+	if !okVoiceImit {
+		voiceImitVal = 0
+	}
+	if !okVoiceName {
+		voiceNameVal = 0
+	}
+	if !okVoiceReset {
+		voiceResetVal = 0
 	}
 
 	stopProb := 0.0
@@ -213,6 +253,9 @@ func (c *Client) RouteGameIntent(
 		WantsToStopGame:         stopProb,
 		WantsMusicControl:       musicVal,
 		WantsCameraControl:      cameraVal,
+		WantsVoiceImitation:     voiceImitVal,
+		HasImitationName:        voiceNameVal,
+		WantsVoiceReset:         voiceResetVal,
 		Source:                  "jev",
 		Model:                   c.model,
 		LatencyMs:               latencyMs,

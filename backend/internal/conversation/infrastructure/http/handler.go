@@ -25,6 +25,7 @@ type Handler struct {
 	turnGate      *turnapp.EvaluateTurnUseCase
 	leaderboard   *lbapp.ManageLeaderboardUseCase
 	music         *musicapp.ManageMusicUseCase
+	ttsURL        string
 	sttURL        string
 	jevConfigured bool
 	corsOrigin    string
@@ -65,6 +66,7 @@ func NewHandler(
 	turnGate *turnapp.EvaluateTurnUseCase,
 	leaderboard *lbapp.ManageLeaderboardUseCase,
 	music *musicapp.ManageMusicUseCase,
+	ttsURL string,
 	sttURL string,
 	jevConfigured bool,
 	corsOrigin, modelName, voiceName string,
@@ -76,6 +78,7 @@ func NewHandler(
 		turnGate:      turnGate,
 		leaderboard:   leaderboard,
 		music:         music,
+		ttsURL:        strings.TrimRight(ttsURL, "/"),
 		sttURL:        strings.TrimRight(sttURL, "/"),
 		jevConfigured: jevConfigured,
 		corsOrigin:    corsOrigin,
@@ -99,11 +102,13 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/music/play", h.handleMusicPlay)
 	mux.HandleFunc("GET /api/v1/music/jobs/{id}", h.handleMusicJob)
 	mux.HandleFunc("GET /api/v1/music/stream/{id}", h.handleMusicStream)
+	mux.HandleFunc("GET /api/v1/music/cover/{id}", h.handleMusicCover)
 	mux.HandleFunc("GET /api/v1/music/lyrics/{id}", h.handleMusicLyrics)
 	mux.HandleFunc("GET /api/v1/music/lyrics-status/{id}", h.handleMusicLyricsStatus)
 	mux.HandleFunc("POST /api/v1/music/tracks/{id}/base", h.handleMusicSetBase)
 	mux.HandleFunc("DELETE /api/v1/music/tracks/{id}", h.handleMusicDelete)
 	mux.HandleFunc("GET /api/v1/voice/ws", h.handleVoiceWS)
+	mux.HandleFunc("POST /api/v1/voice/imitate", h.handleVoiceImitate)
 	return h.withCORS(mux)
 }
 
@@ -232,17 +237,19 @@ func (h *Handler) handleVisionReset(w http.ResponseWriter, r *http.Request) {
 }
 
 type askRequest struct {
-	Prompt           string                     `json:"prompt"`
-	History          []domain.HistoryMessage    `json:"history"`
-	ProactiveTrigger string                     `json:"proactiveTrigger"`
-	KnownPlayerName  string                     `json:"knownPlayerName,omitempty"`
-	LyricsReadyTitle string                     `json:"lyricsReadyTitle,omitempty"`
-	GameResult       *domain.GameOverContext    `json:"gameResult,omitempty"`
-	GameCallout      *domain.GameCalloutContext `json:"gameCallout,omitempty"`
-	DJContext        *domain.DJContext          `json:"djContext,omitempty"`
-	GameState        *domain.LiveGameState      `json:"gameState,omitempty"`
-	FacialExpression *domain.FacialExpression   `json:"facialExpression,omitempty"`
-	VocalProsody     *domain.VocalProsody       `json:"vocalProsody,omitempty"`
+	Prompt            string                     `json:"prompt"`
+	History           []domain.HistoryMessage    `json:"history"`
+	Voice             string                     `json:"voice,omitempty"`
+	ImitatedVoiceName string                     `json:"imitatedVoiceName,omitempty"`
+	ProactiveTrigger  string                     `json:"proactiveTrigger"`
+	KnownPlayerName   string                     `json:"knownPlayerName,omitempty"`
+	LyricsReadyTitle  string                     `json:"lyricsReadyTitle,omitempty"`
+	GameResult        *domain.GameOverContext    `json:"gameResult,omitempty"`
+	GameCallout       *domain.GameCalloutContext `json:"gameCallout,omitempty"`
+	DJContext         *domain.DJContext          `json:"djContext,omitempty"`
+	GameState         *domain.LiveGameState      `json:"gameState,omitempty"`
+	FacialExpression  *domain.FacialExpression   `json:"facialExpression,omitempty"`
+	VocalProsody      *domain.VocalProsody       `json:"vocalProsody,omitempty"`
 }
 
 func (h *Handler) handleMood(w http.ResponseWriter, _ *http.Request) {
@@ -353,17 +360,19 @@ func (h *Handler) handleAsk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := h.askUseCase.Execute(r.Context(), application.AskSeraInput{
-		Prompt:           body.Prompt,
-		History:          body.History,
-		ProactiveTrigger: body.ProactiveTrigger,
-		KnownPlayerName:  body.KnownPlayerName,
-		LyricsReadyTitle: body.LyricsReadyTitle,
-		GameResult:       body.GameResult,
-		GameCallout:      body.GameCallout,
-		DJContext:        body.DJContext,
-		GameState:        body.GameState,
-		FacialExpression: body.FacialExpression,
-		VocalProsody:     prosody,
+		Prompt:            body.Prompt,
+		History:           body.History,
+		Voice:             body.Voice,
+		ImitatedVoiceName: body.ImitatedVoiceName,
+		ProactiveTrigger:  body.ProactiveTrigger,
+		KnownPlayerName:   body.KnownPlayerName,
+		LyricsReadyTitle:  body.LyricsReadyTitle,
+		GameResult:        body.GameResult,
+		GameCallout:       body.GameCallout,
+		DJContext:         body.DJContext,
+		GameState:         body.GameState,
+		FacialExpression:  body.FacialExpression,
+		VocalProsody:      prosody,
 	}, writeEvent)
 
 	if err != nil && r.Context().Err() == nil {

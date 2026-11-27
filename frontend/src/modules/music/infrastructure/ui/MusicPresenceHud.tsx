@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useVisionStore } from '../../../vision/infrastructure/state/useVisionStore'
-import { useVoiceStore } from '../../../voice/infrastructure/state/useVoiceStore'
 import { useMusicStore } from '../state/useMusicStore'
 
 function formatDuration(sec: number): string {
@@ -27,7 +26,6 @@ export function MusicPresenceHud() {
   const isPlaying = useMusicStore((s) => s.isPlaying)
   const armedForFirstGesture = useMusicStore((s) => s.armedForFirstGesture)
   const mode = useMusicStore((s) => s.mode)
-  const djBoothPhase = useMusicStore((s) => s.djBoothPhase)
   const volume = useMusicStore((s) => s.volume)
   const partyVolume = useMusicStore((s) => s.partyVolume)
   const artistRadioLabel = useMusicStore((s) => s.artistRadioLabel)
@@ -39,9 +37,6 @@ export function MusicPresenceHud() {
   const errorMessage = useMusicStore((s) => s.errorMessage)
 
   const cameraStatus = useVisionStore((s) => s.cameraStatus)
-  const micStatus = useVoiceStore((s) => s.micStatus)
-  const isHearingSpeech = useVoiceStore((s) => s.isHearingSpeech)
-  const liveTranscript = useVoiceStore((s) => s.liveTranscript)
 
   const toggleDrawer = useMusicStore((s) => s.toggleDrawer)
   const closeDrawer = useMusicStore((s) => s.closeDrawer)
@@ -121,47 +116,9 @@ export function MusicPresenceHud() {
 
   const showCameraDeniedExit =
     mode === 'music_mode' && (cameraStatus === 'denied' || cameraStatus === 'error')
-  const showDjBoothPill = mode === 'music_mode' && djBoothPhase !== 'idle'
 
   return (
     <>
-      {/* Minimal live DJ Booth voice cue ONLY while Cabina DJ (🤘+✋) is active */}
-      {showDjBoothPill && (
-        <div
-          role="status"
-          aria-live="polite"
-          style={{
-            bottom: showCameraDeniedExit
-              ? 'max(3.75rem, calc(env(safe-area-inset-bottom, 0px) + 2.75rem))'
-              : 'max(1.25rem, env(safe-area-inset-bottom, 0px))',
-          }}
-          className="pointer-events-none fixed left-1/2 z-30 -translate-x-1/2"
-        >
-          <div className="flex max-w-[min(28rem,calc(100vw-2rem))] items-center gap-2.5 rounded-full border border-white/15 bg-black/72 px-4 py-2 text-xs text-white/90 shadow-[0_8px_32px_rgba(0,0,0,0.75)] backdrop-blur-xl">
-            <span
-              className={`h-2 w-2 shrink-0 rounded-full ${
-                djBoothPhase === 'listening'
-                  ? isHearingSpeech
-                    ? 'animate-ping bg-emerald-400'
-                    : 'animate-pulse bg-sky-400'
-                  : 'animate-pulse bg-fuchsia-400'
-              }`}
-            />
-            <span className="truncate font-medium">
-              {djBoothPhase === 'asking'
-                ? 'Cabina DJ · Sera preguntando…'
-                : djBoothPhase === 'responding'
-                  ? 'Cabina DJ · Sera preparando tu música…'
-                  : micStatus === 'denied' || micStatus === 'error'
-                    ? 'Micrófono bloqueado en el navegador'
-                    : liveTranscript.trim().length > 0
-                      ? `"${liveTranscript.trim()}"`
-                      : 'Cabina DJ · Habla ahora (directo a Sera)'}
-            </span>
-          </div>
-        </div>
-      )}
-
       {/* Subtle escape tap ONLY if camera was denied so user is never trapped in Modo Fiesta */}
       {showCameraDeniedExit && (
         <div

@@ -1,14 +1,80 @@
 import { create } from 'zustand'
 import { useAvatarStore } from '../../../avatar/infrastructure/state/useAvatarStore'
+import { particleHologram } from '../../../particles/infrastructure/ParticleHologramEngine'
 import type { MicStatus, TurnVerdictEvent } from '../../domain/VoiceSessionState'
 import { BrowserPcmMicAdapter } from '../audio/BrowserPcmMicAdapter'
 import { VoiceWebSocketAdapter } from '../ws/VoiceWebSocketAdapter'
+import {
+  pauseMusicIfPlayingForImitation,
+  registerVoiceImitationStarter,
+  resumeMusicAfterImitation,
+} from './voiceImitationBridge'
 
 const micAdapter = new BrowserPcmMicAdapter()
 const wsAdapter = new VoiceWebSocketAdapter()
 
 let avatarUnsubscribe: (() => void) | null = null
 let djBoothTranscriptHandler: ((transcript: string) => boolean) | null = null
+let clearSentTranscriptTimer: number | null = null
+let activeImitationSeq = 0
+
+interface ImitationCaptureBuffer {
+  chunks: Int16Array[]
+  totalSamples: number
+  latestLevel: number
+}
+
+let imitationCapture: ImitationCaptureBuffer | null = null
+
+function playCountdownTone(startFreq: number, endFreq: number, durationSec: number, gainPeak: number): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+    const ctx = new AudioCtx()
+    const now = ctx.currentTime
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(startFreq, now)
+    if (endFreq !== startFreq) {
+      osc.frequency.exponentialRampToValueAtTime(endFreq, now + durationSec * 0.65)
+    }
+    gain.gain.setValueAtTime(0.0001, now)
+    gain.gain.exponentialRampToValueAtTime(gainPeak, now + 0.018)
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec)
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.start(now)
+    osc.stop(now + durationSec + 0.03)
+    window.setTimeout(() => {
+      void ctx.close()
+    }, Math.ceil((durationSec + 0.1) * 1000))
+  } catch {
+    // Audio feedback cue is best-effort only
+  }
+}
+
+function encodeInt16ChunksToBase64(chunks: readonly Int16Array[], totalSamples: number): string {
+  const merged = new Int16Array(totalSamples)
+  let offset = 0
+  for (const ch of chunks) {
+    merged.set(ch, offset)
+    offset += ch.length
+  }
+  const bytes = new Uint8Array(merged.buffer)
+  let binary = ''
+  const blockSize = 0x8000
+  for (let i = 0; i < bytes.length; i += blockSize) {
+    const slice = bytes.subarray(i, Math.min(i + blockSize, bytes.length))
+    binary += String.fromCharCode(...slice)
+  }
+  return window.btoa(binary)
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
+}
 
 export function registerDjBoothTranscriptHandler(handler: (transcript: string) => boolean): void {
   djBoothTranscriptHandler = handler
@@ -33,13 +99,20 @@ interface VoiceStoreState {
   isHearingSpeech: boolean
   waitingMore: boolean
   liveTranscript: string
+  lastSentTranscript: string
+  lastSentAt: number
   lastVerdict: TurnVerdictEvent | null
   errorMessage: string | null
   musicModePaused: boolean
   directBoothMode: boolean
   boothInputMuted: boolean
+  isRecordingImitation: boolean
   setMusicModePaused: (paused: boolean) => void
   setDirectBoothState: (directBooth: boolean, inputMuted: boolean) => void
+  recordVoiceSample: (
+    durationMs: number,
+    onTick: (remainingSec: number, progress01: number, micLevel: number) => void,
+  ) => Promise<{ pcm16Base64: string; sampleRate: number }>
   toggleMic: () => Promise<void>
   startMic: () => Promise<void>
   stopMic: () => void
@@ -51,11 +124,14 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
   isHearingSpeech: false,
   waitingMore: false,
   liveTranscript: '',
+  lastSentTranscript: '',
+  lastSentAt: 0,
   lastVerdict: null,
   errorMessage: null,
   musicModePaused: false,
   directBoothMode: false,
   boothInputMuted: false,
+  isRecordingImitation: false,
 
   setMusicModePaused: (paused) => {
     set({ musicModePaused: paused })
@@ -145,6 +221,17 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
           const prompt = verdict.transcript.trim()
           set({ liveTranscript: '', waitingMore: false })
           if (!prompt) return
+          if (clearSentTranscriptTimer !== null) {
+            window.clearTimeout(clearSentTranscriptTimer)
+          }
+          const sentAt = Date.now()
+          set({ lastSentTranscript: prompt, lastSentAt: sentAt })
+          clearSentTranscriptTimer = window.setTimeout(() => {
+            if (get().lastSentAt === sentAt) {
+              set({ lastSentTranscript: '' })
+            }
+            clearSentTranscriptTimer = null
+          }, 2000)
 
           // If Modo Fiesta DJ Booth (🤘 + ✋) is listening, claim the transcript & auto-close mic immediately!
           if (djBoothTranscriptHandler && djBoothTranscriptHandler(prompt)) {
@@ -173,7 +260,20 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
 
       await micAdapter.start(
         (pcm16Buffer) => {
-          if (get().boothInputMuted) return
+          if (imitationCapture) {
+            const copy = new Int16Array(pcm16Buffer.slice(0))
+            imitationCapture.chunks.push(copy)
+            imitationCapture.totalSamples += copy.length
+            let sumSq = 0
+            for (let i = 0; i < copy.length; i++) {
+              const s = copy[i] / 32768
+              sumSq += s * s
+            }
+            const rms = Math.sqrt(sumSq / Math.max(1, copy.length))
+            imitationCapture.latestLevel = Math.min(1, rms * 8.5)
+            return
+          }
+          if (get().boothInputMuted || useAvatarStore.getState().voiceImitationPhase === 'cloning') return
           wsAdapter.sendAudioFrame(pcm16Buffer)
         },
         () => {
@@ -234,6 +334,65 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
     })
   },
 
+  recordVoiceSample: async (durationMs, onTick) => {
+    const wasMicActive = get().micStatus === 'active'
+    if (!wasMicActive) {
+      await get().startMic()
+      if (get().micStatus !== 'active') {
+        throw new Error('No se pudo activar el micrófono para grabar la muestra de voz.')
+      }
+    }
+
+    wsAdapter.clearUtterance()
+    imitationCapture = {
+      chunks: [],
+      totalSamples: 0,
+      latestLevel: 0,
+    }
+    set({
+      isRecordingImitation: true,
+      liveTranscript: '',
+      isHearingSpeech: false,
+      waitingMore: false,
+    })
+
+    const startedAt = performance.now()
+    let smoothLevel = 0
+    let captured: ImitationCaptureBuffer | null = null
+
+    try {
+      await new Promise<void>((resolve) => {
+        const step = () => {
+          const elapsed = performance.now() - startedAt
+          const remainingMs = Math.max(0, durationMs - elapsed)
+          const progress01 = Math.max(0, Math.min(1, remainingMs / Math.max(1, durationMs)))
+          const rawLevel = imitationCapture?.latestLevel ?? 0
+          smoothLevel += (rawLevel - smoothLevel) * 0.35
+          onTick(remainingMs / 1000, progress01, smoothLevel)
+          if (remainingMs <= 0) {
+            resolve()
+            return
+          }
+          window.requestAnimationFrame(step)
+        }
+        window.requestAnimationFrame(step)
+      })
+    } finally {
+      captured = imitationCapture
+      imitationCapture = null
+      set({ isRecordingImitation: false })
+      wsAdapter.clearUtterance()
+      if (!wasMicActive) {
+        get().stopMic()
+      }
+    }
+    if (captured) {
+      const pcm16Base64 = encodeInt16ChunksToBase64(captured.chunks, captured.totalSamples)
+      return { pcm16Base64, sampleRate: 16000 }
+    }
+    return { pcm16Base64: '', sampleRate: 16000 }
+  },
+
   toggleMic: async () => {
     if (get().micStatus === 'active' || get().micStatus === 'requesting') {
       get().stopMic()
@@ -242,3 +401,117 @@ export const useVoiceStore = create<VoiceStoreState>((set, get) => ({
     }
   },
 }))
+
+async function runVoiceImitationFlow(personName: string, durationSec: number): Promise<void> {
+  const seq = ++activeImitationSeq
+  const avatar = useAvatarStore.getState()
+  avatar.setVoiceImitationPhase('armed')
+
+  // 1. Wait until Sera finishes speaking her 7s prompt instruction so her own audio never leaks into the clip
+  const waitDeadline = Date.now() + 26_000
+  let sawBusy = avatar.isRequesting || avatar.stream.status === 'playing' || avatar.mode !== 'idle'
+  while (Date.now() < waitDeadline) {
+    if (seq !== activeImitationSeq) return
+    const cur = useAvatarStore.getState()
+    const busy = cur.isRequesting || cur.stream.status === 'playing' || cur.mode === 'speaking'
+    if (busy) {
+      sawBusy = true
+    } else if (sawBusy || Date.now() > waitDeadline - 24_000) {
+      break
+    }
+    await sleepMs(60)
+  }
+  if (seq !== activeImitationSeq) return
+
+  // Natural room-reverb settle before opening the 7-second clean recording window
+  await sleepMs(200)
+  if (seq !== activeImitationSeq) return
+
+  // Temporarily pause music if playing so the cloned voice has zero background music bleed
+  const pausedMusicForRecording = pauseMusicIfPlayingForImitation()
+  if (pausedMusicForRecording) {
+    await sleepMs(120)
+  }
+
+  let sample: { pcm16Base64: string; sampleRate: number }
+  try {
+    useAvatarStore.getState().setVoiceImitationPhase('recording')
+    playCountdownTone(587.33, 880, 0.16, 0.13)
+    sample = await useVoiceStore.getState().recordVoiceSample(
+      Math.max(4, Math.min(10, durationSec)) * 1000,
+      (remainingSec, progress01, micLevel) => {
+        if (seq !== activeImitationSeq) return
+        particleHologram.showVoiceCountdown(remainingSec, progress01, personName, micLevel)
+      },
+    )
+  } catch {
+    particleHologram.dismiss()
+    useAvatarStore.getState().setVoiceImitationPhase('idle')
+    if (pausedMusicForRecording) {
+      resumeMusicAfterImitation()
+    }
+    await useAvatarStore.getState().triggerProactive('voice_imitation_failed', {
+      imitatedVoiceName: personName,
+    })
+    return
+  }
+
+  if (seq !== activeImitationSeq) {
+    particleHologram.dismiss()
+    return
+  }
+
+  // 2. Countdown hit 0 -> dissolve into Sera's electric Thinking animation while cloning (~0.8-1.2s)
+  playCountdownTone(659.25, 523.25, 0.1, 0.08)
+  particleHologram.dismiss()
+  useAvatarStore.getState().setVoiceImitationPhase('cloning')
+
+  try {
+    const resp = await fetch('/api/v1/voice/imitate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: personName,
+        pcm16Base64: sample.pcm16Base64,
+        sampleRate: sample.sampleRate,
+      }),
+    })
+    const data = (await resp.json().catch(() => ({ ok: false }))) as {
+      ok?: boolean
+      voiceId?: string
+      name?: string
+    }
+
+    if (seq !== activeImitationSeq) return
+
+    if (resp.ok && data.ok && data.voiceId) {
+      const resolvedName = data.name?.trim() || personName
+      // Ephemeral in-memory override only -> page reload always restores Sera's real voice
+      useAvatarStore.getState().setActiveVoiceOverride(data.voiceId, resolvedName)
+      useAvatarStore.getState().setVoiceImitationPhase('idle')
+      await useAvatarStore.getState().triggerProactive('voice_imitation_ready', {
+        voice: data.voiceId,
+        imitatedVoiceName: resolvedName,
+      })
+    } else {
+      useAvatarStore.getState().setVoiceImitationPhase('idle')
+      await useAvatarStore.getState().triggerProactive('voice_imitation_failed', {
+        imitatedVoiceName: personName,
+      })
+    }
+  } catch {
+    if (seq !== activeImitationSeq) return
+    useAvatarStore.getState().setVoiceImitationPhase('idle')
+    await useAvatarStore.getState().triggerProactive('voice_imitation_failed', {
+      imitatedVoiceName: personName,
+    })
+  } finally {
+    if (pausedMusicForRecording) {
+      resumeMusicAfterImitation()
+    }
+  }
+}
+
+registerVoiceImitationStarter((name, durationSec) => {
+  void runVoiceImitationFlow(name, durationSec)
+})

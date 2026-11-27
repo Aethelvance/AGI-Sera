@@ -15,12 +15,14 @@ import {
   registerDjBoothTranscriptHandler,
   useVoiceStore,
 } from '../../../voice/infrastructure/state/useVoiceStore'
+import { registerMusicPauseBridge } from '../../../voice/infrastructure/state/voiceImitationBridge'
 import type {
   MusicControlAction,
   MusicDownloadJob,
   MusicPlaybackMode,
   MusicTrack,
 } from '../../domain/MusicTypes'
+import { ParticleAlbumArtEngine } from '../albumart/ParticleAlbumArtEngine'
 import { WebAudioMusicEngine } from '../audio/WebAudioMusicEngine'
 import { MusicApiClient } from '../http/MusicApiClient'
 import { ParticleKaraokeEngine } from '../karaoke/ParticleKaraokeEngine'
@@ -29,6 +31,7 @@ import type { KaraokePreviewSnapshot } from '../karaoke/ParticleKaraokeEngine'
 const api = new MusicApiClient()
 const engine = new WebAudioMusicEngine()
 const karaokeEngine = new ParticleKaraokeEngine()
+const albumArtEngine = new ParticleAlbumArtEngine()
 
 let initialized = false
 let jobPollTimer: number | null = null
@@ -105,6 +108,10 @@ function pickNextDjTarget(): number {
 
 export function getKaraokeEngine(): ParticleKaraokeEngine {
   return karaokeEngine
+}
+
+export function getAlbumArtEngine(): ParticleAlbumArtEngine {
+  return albumArtEngine
 }
 
 export function getMusicPlaybackTimeMs(): number {
@@ -621,6 +628,7 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
         : get().playHistory
 
     karaokeEngine.setLyrics(null)
+    void albumArtEngine.loadCoverForTrack(track.id)
     set({
       currentTrack: track,
       playHistory: nextHistory,
@@ -791,6 +799,7 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
       void get().wakeFromMusicMode(false)
     }
     karaokeEngine.setLyrics(null)
+    albumArtEngine.clear()
     set({
       userPaused: true,
       armedForFirstGesture: false,
@@ -1387,3 +1396,9 @@ function trackDownloadJob(
     void poll()
   }, 400)
 }
+
+registerMusicPauseBridge({
+  isPlaying: () => useMusicStore.getState().isPlaying,
+  pause: () => useMusicStore.getState().handleSeraControlAction('pause'),
+  resume: () => useMusicStore.getState().handleSeraControlAction('resume'),
+})

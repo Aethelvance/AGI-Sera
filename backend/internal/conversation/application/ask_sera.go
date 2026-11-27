@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"agi-sera/backend/internal/conversation/domain"
@@ -13,18 +14,19 @@ import (
 const sentenceQueueCapacity = 32
 
 type AskSeraInput struct {
-	Prompt           string
-	History          []domain.HistoryMessage
-	Voice            string
-	ProactiveTrigger string                     // optional: "approach_callout" | "silent_stare_tease" | "game_over" | "game_callout" | "lyrics_ready" | "dj_listen_prompt" | "dj_banter" | "dj_skip_rescue"
-	KnownPlayerName  string                     // optional: remembers the active session player's name across matches
-	LyricsReadyTitle string                     // populated when ProactiveTrigger == "lyrics_ready"
-	GameResult       *domain.GameOverContext    // populated when ProactiveTrigger == "game_over"
-	GameCallout      *domain.GameCalloutContext // populated when ProactiveTrigger == "game_callout"
-	DJContext        *domain.DJContext          // populated when ProactiveTrigger == "dj_banter" | "dj_skip_rescue"
-	GameState        *domain.LiveGameState      // populated while a swarm spaceship match is in progress
-	FacialExpression *domain.FacialExpression   // stabilized browser MediaPipe FaceLandmarker cue
-	VocalProsody     *domain.VocalProsody       // real-time CPU vocal prosody cue from STT worker
+	Prompt            string
+	History           []domain.HistoryMessage
+	Voice             string
+	ImitatedVoiceName string                     // optional: active ephemeral imitated person's name (in-memory session only)
+	ProactiveTrigger  string                     // optional: "approach_callout" | "silent_stare_tease" | "game_over" | "game_callout" | "lyrics_ready" | "dj_listen_prompt" | "dj_banter" | "dj_skip_rescue" | "voice_imitation_ready" | "voice_imitation_failed"
+	KnownPlayerName   string                     // optional: remembers the active session player's name across matches
+	LyricsReadyTitle  string                     // populated when ProactiveTrigger == "lyrics_ready"
+	GameResult        *domain.GameOverContext    // populated when ProactiveTrigger == "game_over"
+	GameCallout       *domain.GameCalloutContext // populated when ProactiveTrigger == "game_callout"
+	DJContext         *domain.DJContext          // populated when ProactiveTrigger == "dj_banter" | "dj_skip_rescue"
+	GameState         *domain.LiveGameState      // populated while a swarm spaceship match is in progress
+	FacialExpression  *domain.FacialExpression   // stabilized browser MediaPipe FaceLandmarker cue
+	VocalProsody      *domain.VocalProsody       // real-time CPU vocal prosody cue from STT worker
 }
 
 type allowlistToolExecutor struct {
@@ -188,8 +190,29 @@ func buildProactiveDirective(
 	djSamples []domain.DJTrackSummary,
 	djVibes []domain.DJVibeOption,
 	lyricsTitle string,
+	imitatedName string,
 ) string {
 	switch strings.TrimSpace(trigger) {
+	case "voice_imitation_ready":
+		name := strings.TrimSpace(imitatedName)
+		if name == "" {
+			name = "tú"
+		}
+		return fmt.Sprintf(
+			"EVENTO INTERNO PROACTIVO: Acabas de terminar de clonar la voz de '%s' y YA ESTÁS HABLANDO CON SU VOZ en esta misma frase. NO llames herramientas. Di con chispa, picardía y naturalidad en 1 o 2 frases cortas algo como: '¡Ya soy %s! ¿Qué te parece? ¿Hablo así o quieres que regrese a mi voz normal?'",
+			name,
+			name,
+		)
+	case "voice_imitation_failed":
+		name := strings.TrimSpace(imitatedName)
+		if name == "" {
+			return "EVENTO INTERNO PROACTIVO: Terminó la cuenta regresiva de siete segundos para imitar voz, pero casi no se escuchó voz clara en el micrófono. NO llames herramientas. Avísale con humor ligero en 1 o 2 frases cortas que no alcanzaste a atrapar su voz bien y que cuando quiera lo intentan otra vez hablando un poquito más fuerte."
+		}
+		return fmt.Sprintf(
+			"EVENTO INTERNO PROACTIVO: Terminó la cuenta regresiva de siete segundos para imitar a '%s', pero casi no se escuchó voz clara en el micrófono. NO llames herramientas. Avísale con humor ligero en 1 o 2 frases cortas que no alcanzaste a atrapar bien la voz de %s y que cuando quiera lo intentan otra vez hablando un poco más fuerte.",
+			name,
+			name,
+		)
 	case "lyrics_ready":
 		title := strings.TrimSpace(lyricsTitle)
 		if title == "" {
@@ -383,7 +406,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 			djVibes = uc.djCatalogProvider.SampleVibeBuckets(ctx, excludeVibe, exclude)
 			djSamples = uc.djCatalogProvider.SamplePartyTracks(ctx, exclude, 10)
 		}
-		rawPrompt = buildProactiveDirective(trigger, input.GameResult, input.GameCallout, input.DJContext, djSamples, djVibes, input.LyricsReadyTitle)
+		rawPrompt = buildProactiveDirective(trigger, input.GameResult, input.GameCallout, input.DJContext, djSamples, djVibes, input.LyricsReadyTitle, input.ImitatedVoiceName)
 	} else if input.DJContext != nil && input.DJContext.BoothRequest && rawPrompt != "" {
 		// User spoke directly inside the Modo Fiesta DJ Booth (🤘 + ✋): wrap with live booth context
 		// so open-ended mood/artist/song requests stay seamlessly inside Modo Fiesta.
@@ -405,9 +428,20 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		return err
 	}
 
+	var speechMu sync.RWMutex
 	speechOpts := uc.speech
 	if override := strings.TrimSpace(input.Voice); override != "" {
 		speechOpts.Voice = override
+	}
+	getSpeechOpts := func() domain.SpeechOptions {
+		speechMu.RLock()
+		defer speechMu.RUnlock()
+		return speechOpts
+	}
+	resetSpeechToDefault := func() {
+		speechMu.Lock()
+		speechOpts.Voice = uc.speech.Voice
+		speechMu.Unlock()
 	}
 
 	if err := emit(domain.StreamEvent{Type: domain.EventThinking}); err != nil {
@@ -435,7 +469,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 			synthErr := uc.tts.SynthesizeStream(
 				pipelineCtx,
 				item.text,
-				speechOpts,
+				getSpeechOpts(),
 				func(chunk domain.AudioChunk) error {
 					ev := domain.StreamEvent{
 						Type:            domain.EventAudio,
@@ -529,17 +563,18 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 	}
 
 	// JEV System One (with fail-safe deterministic fallback) decides whether this turn
-	// needs game arcade context and exactly which tools may be exposed.
+	// needs game, music, camera, or voice-imitation context and exactly which tools may be exposed.
 	routing := resolveGameRouting(
 		pipelineCtx,
 		uc.gameRouter,
 		domain.GameRouteInput{
-			UserMessage:          rawPrompt,
-			LastAssistantMessage: lastAssistantMsg,
-			RecentTurns:          input.History,
-			KnownPlayerName:      strings.TrimSpace(input.KnownPlayerName),
-			GameCurrentlyActive:  liveGame.Active,
-			ActiveGameID:         liveGame.GameID,
+			UserMessage:             rawPrompt,
+			LastAssistantMessage:    lastAssistantMsg,
+			RecentTurns:             input.History,
+			KnownPlayerName:         strings.TrimSpace(input.KnownPlayerName),
+			GameCurrentlyActive:     liveGame.Active,
+			ActiveGameID:            liveGame.GameID,
+			ActiveImitatedVoiceName: strings.TrimSpace(input.ImitatedVoiceName),
 		},
 		input.ProactiveTrigger,
 	)
@@ -573,6 +608,12 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		if routing.AllowCameraTool {
 			allowed["control_camera"] = true
 		}
+		if routing.AllowStartVoiceImitation {
+			allowed["start_voice_imitation"] = true
+		}
+		if routing.AllowResetVoice {
+			allowed["reset_voice"] = true
+		}
 		if len(allowed) > 0 {
 			activeTools = allowlistToolExecutor{
 				inner:          uc.tools,
@@ -591,6 +632,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		liveGame,
 		routing.InjectGamePrompt,
 		routing.InjectMusicPrompt,
+		routing.VoiceImitationPrompt,
 		activeTools,
 		func(delta string) error {
 			for _, sentence := range sentenceBuf.Push(delta) {
@@ -601,6 +643,10 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 			return nil
 		},
 		func(action domain.ClientAction) error {
+			if action.Type == "voice_imitation_reset" {
+				// Switch back to Sera's real default voice immediately so her reply on THIS turn sounds like her again!
+				resetSpeechToDefault()
+			}
 			actionCopy := action
 			return emit(domain.StreamEvent{
 				Type:   domain.EventAction,

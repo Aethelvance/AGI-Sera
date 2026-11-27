@@ -46,10 +46,20 @@ STT_PORT = int(os.getenv("STT_PORT", "8004"))
 STT_MODEL_NAME = os.getenv("STT_MODEL", "large-v3-turbo")
 STT_COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "int8")
 STT_LANGUAGE = os.getenv("STT_LANGUAGE", "es")
-STT_INITIAL_PROMPT = os.getenv(
-    "STT_INITIAL_PROMPT",
-    "Conversación natural en español con Sera. Preguntas como cómo, qué, cuándo, por qué.",
-)
+# Keep initial_prompt empty by default: meta-sentences in initial_prompt leak verbatim into
+# Whisper transcripts during short pauses or background music; use CTranslate2 `hotwords` instead.
+STT_INITIAL_PROMPT = os.getenv("STT_INITIAL_PROMPT", "").strip()
+STT_HOTWORDS = os.getenv(
+    "STT_HOTWORDS",
+    (
+        "Sera, Nightcore, Minecraft, Remix, Slowed, Reverb, Phonk, Chill, Lo-fi, Rock, Pop, Dance, "
+        "Techno, House, Synthwave, Dubstep, Trap, Acoustic, Karaoke, Playlist, YouTube, Spotify, "
+        "Neon Pong, Space Shooter, Tank 1990, De La Rose, María Becerra, Bad Bunny, KHEA, Tiago PZK, "
+        "LIT killah, Bizarrap, Myke Towers, KAROL G, Avicii, Coldplay, BTS, Nicki Nicole, Duki, "
+        "Feid, Rauw Alejandro, The Weeknd, Billie Eilish, Imagine Dragons, Linkin Park, Marshmello, "
+        "Skrillex, Daft Punk, Bruno Mars, Dua Lipa, Ed Sheeran"
+    ),
+).strip()
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models" / "stt"
 
 SAMPLE_RATE = 16000
@@ -112,7 +122,8 @@ class STTEngine:
         segments, _info = self.model.transcribe(
             padded,
             language=STT_LANGUAGE,
-            initial_prompt=STT_INITIAL_PROMPT,
+            initial_prompt=STT_INITIAL_PROMPT or None,
+            hotwords=STT_HOTWORDS or None,
             beam_size=2 if is_final else 1,
             best_of=1,
             temperature=0.0,
@@ -128,6 +139,48 @@ class STTEngine:
     async def transcribe(self, audio_f32: np.ndarray, is_final: bool) -> str:
         async with self._transcribe_lock:
             return await asyncio.to_thread(self.transcribe_sync, audio_f32, is_final)
+
+    def transcribe_clean_sync(self, audio_f32: np.ndarray, language: str | None = None) -> str:
+        """Clean unbiased transcription for voice-cloning reference clips (no music hotwords bias)."""
+        if not self.ready or self.model is None or audio_f32.size < int(SAMPLE_RATE * 0.35):
+            return ""
+        padded = np.concatenate([LEAD_PAD, audio_f32, TRAIL_PAD])
+        segments, _info = self.model.transcribe(
+            padded,
+            language=(language or STT_LANGUAGE or None),
+            beam_size=2,
+            best_of=1,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.58,
+            log_prob_threshold=-0.95,
+            compression_ratio_threshold=2.2,
+            vad_filter=True,
+        )
+        parts: list[str] = []
+        for seg in segments:
+            seg_txt = (seg.text or "").strip()
+            if not seg_txt or _is_whisper_hallucination(seg_txt):
+                continue
+            parts.append(seg_txt)
+        return " ".join(parts).strip()
+
+    async def transcribe_wav_file(self, audio_path: str, language: str | None = None) -> dict:
+        audio_f32, duration_ms = await self._decode_audio_16k(audio_path)
+        if audio_f32.size == 0:
+            return {"text": "", "durationMs": 0, "rms": 0.0, "peak": 0.0}
+        rms = float(np.sqrt(np.mean(audio_f32 * audio_f32) + 1e-12))
+        peak = float(np.max(np.abs(audio_f32)))
+        async with self._transcribe_lock:
+            text = await asyncio.to_thread(self.transcribe_clean_sync, audio_f32, language)
+        if _is_whisper_hallucination(text):
+            text = ""
+        return {
+            "text": text,
+            "durationMs": duration_ms,
+            "rms": round(rms, 5),
+            "peak": round(peak, 5),
+        }
 
     def _align_window_sync(self, audio_f32: np.ndarray, offset_s: float, language: str | None) -> tuple[list[dict], str]:
         if not self.ready or self.model is None or audio_f32.size < int(SAMPLE_RATE * 0.4):
@@ -1095,6 +1148,36 @@ async def align_song_endpoint(request: Request) -> JSONResponse:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:
         print(f"[stt-worker] align-song error: {exc}")
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+@app.post("/api/v1/stt/transcribe-wav")
+async def transcribe_wav_endpoint(request: Request) -> JSONResponse:
+    if not engine.ready:
+        return JSONResponse({"error": "stt model not ready"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid json"}, status_code=400)
+
+    audio_path = str(body.get("audioPath") or "").strip()
+    language = str(body.get("language") or "").strip() or None
+    if not audio_path:
+        return JSONResponse({"error": "audioPath is required"}, status_code=400)
+
+    try:
+        started = time.monotonic()
+        result = await engine.transcribe_wav_file(audio_path, language=language)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(
+            f"[stt-worker] transcribe-wav file={Path(audio_path).name} dur={result.get('durationMs')}ms "
+            f"rms={result.get('rms')} words={len(str(result.get('text') or '').split())} elapsed={elapsed_ms}ms"
+        )
+        return JSONResponse(result)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception as exc:
+        print(f"[stt-worker] transcribe-wav error: {exc}")
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 

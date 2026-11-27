@@ -13,6 +13,7 @@ import {
 import { useGameStore } from '../../../game/infrastructure/state/useGameStore'
 import { readMusicAudioSample } from '../../../music/infrastructure/audio/musicAudioBridge'
 import {
+  getAlbumArtEngine,
   getKaraokeEngine,
   getMusicPlaybackTimeMs,
   getPartyExitProgress,
@@ -47,7 +48,7 @@ export function SynapticSwarmPoints() {
   const arcMaterialRef = useRef<THREE.ShaderMaterial>(null)
   const arcEngineRef = useRef<SynapticArcEngine | null>(null)
   const inGameOverlayRef = useRef<InGameParticleOverlay>(new InGameParticleOverlay())
-  const prevParticleStageRef = useRef<'cloud' | 'game' | 'hologram' | 'karaoke'>('cloud')
+  const prevParticleStageRef = useRef<'cloud' | 'game' | 'hologram' | 'karaoke' | 'album_art'>('cloud')
   const lastGameActiveAtRef = useRef<number>(-10)
   const gameSnapshotRef = useRef<{ pos: Float32Array; meta: Float32Array } | null>(null)
   const scratchRef = useRef({
@@ -130,6 +131,9 @@ export function SynapticSwarmPoints() {
       uGameBlend: { value: 0 },
       uPartyBlend: { value: 0 },
       uPartyExit: { value: 0 },
+      uAlbumPrimary: { value: new THREE.Color('#52dcff') },
+      uAlbumAccent: { value: new THREE.Color('#f257c7') },
+      uAlbumPaletteBlend: { value: 0 },
       uVoiceLevel: { value: 0 },
       uVoiceLow: { value: 0 },
       uVoiceMid: { value: 0 },
@@ -275,17 +279,40 @@ export function SynapticSwarmPoints() {
     ;(shader.uniforms.uCoreColor.value as THREE.Color).set(visual.speakingCoreColor)
     ;(shader.uniforms.uAccentColor.value as THREE.Color).set(visual.speakingAccentColor)
 
-    // Step active 14k-particle mode (Priority: Mini-Game > 3D Particle Hologram > 3D Karaoke > Synaptic Cloud)
+    // Step active 14k-particle mode (Priority: Mini-Game > 3D Hologram > 3D Album Art (intro/bridge) > 3D Karaoke > Synaptic Cloud)
     const activeGame = getActiveGameEngine()
     const gameActive = activeGame.isActive()
     let hologramActive = !gameActive && particleHologram.isActive()
     const karaoke = getKaraokeEngine()
+    const albumArt = getAlbumArtEngine()
     const partyActive = music.musicMode && !gameActive
     const exitProgress = partyActive ? getPartyExitProgress() : 0
     const musicTimeMs = partyActive ? getMusicPlaybackTimeMs() : 0
-    const karaokeHasStageGlyph = partyActive && karaoke.hasVisibleGlyphAt(musicTimeMs)
-    const karaokeReadyBehind = partyActive && (karaoke.hasLyrics() || karaoke.getVisualBlend() > 0.002)
-    let karaokeActive = !hologramActive && karaokeReadyBehind
+
+    // Smoothly harmonize Party Aurora background nebula with the active album's real dominant colors
+    const targetAlbumPalBlend = partyActive && albumArt.hasArtwork() ? 0.72 : 0
+    const curAlbumPalBlend = shader.uniforms.uAlbumPaletteBlend.value as number
+    shader.uniforms.uAlbumPaletteBlend.value =
+      curAlbumPalBlend + (targetAlbumPalBlend - curAlbumPalBlend) * Math.min(1, safeDelta * 2.5)
+    if (albumArt.hasArtwork()) {
+      const pal = albumArt.getPalette()
+      const pCol = shader.uniforms.uAlbumPrimary.value as THREE.Color
+      const aCol = shader.uniforms.uAlbumAccent.value as THREE.Color
+      const colorStep = Math.min(1, safeDelta * 3.0)
+      pCol.r += (pal.primary[0] - pCol.r) * colorStep
+      pCol.g += (pal.primary[1] - pCol.g) * colorStep
+      pCol.b += (pal.primary[2] - pCol.b) * colorStep
+      aCol.r += (pal.accent[0] - aCol.r) * colorStep
+      aCol.g += (pal.accent[1] - aCol.g) * colorStep
+      aCol.b += (pal.accent[2] - aCol.b) * colorStep
+    }
+
+    const albumArtWanted = partyActive && albumArt.hasArtwork() && karaoke.shouldShowAlbumArtAt(musicTimeMs)
+    const karaokeHasStageGlyph = partyActive && !albumArtWanted && karaoke.hasVisibleGlyphAt(musicTimeMs)
+    const karaokeReadyBehind =
+      partyActive && !albumArtWanted && (karaoke.hasLyrics() || karaoke.getVisualBlend() > 0.002)
+    let albumArtActive = !hologramActive && albumArtWanted
+    let karaokeActive = !hologramActive && !albumArtActive && karaokeReadyBehind
     let directHandoffBlendLock = false
 
     const currentPartyBlend = shader.uniforms.uPartyBlend.value as number
@@ -342,7 +369,7 @@ export function SynapticSwarmPoints() {
       prevParticleStageRef.current = 'game'
     } else {
       inGameOverlayRef.current.reset()
-      if (hologramActive || karaokeActive) {
+      if (hologramActive || albumArtActive || karaokeActive) {
         const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
         const gameColAttr = pointsGeometry.getAttribute('aGameColor') as THREE.BufferAttribute
         const gameMetaAttr = pointsGeometry.getAttribute('aGameMeta') as THREE.BufferAttribute
@@ -373,9 +400,9 @@ export function SynapticSwarmPoints() {
           fz: sc.forward.z,
         }
 
-        // Direct incoming morph into Hologram from Karaoke (Volume / Skip / Download) or Game (Leaderboard)!
+        // Direct incoming morph into Hologram from Karaoke, Album Art, or Game (Leaderboard)!
         if (hologramActive && prevStage !== 'hologram') {
-          if (prevStage === 'karaoke' && currentGameBlend > 0.2) {
+          if ((prevStage === 'karaoke' || prevStage === 'album_art') && currentGameBlend > 0.2) {
             particleHologram.adoptExternalPositions(posArr, metaArr, camBasis, Math.max(0.96, currentGameBlend))
             directHandoffBlendLock = true
           } else if (
@@ -393,13 +420,23 @@ export function SynapticSwarmPoints() {
           }
         }
 
+        // Direct incoming morph between Karaoke <-> 3D Album Art (zero cloud bounce on intro & instrumental solos!)
+        if (albumArtActive && prevStage === 'karaoke' && currentGameBlend > 0.2) {
+          albumArt.adoptExternalPositions(posArr, metaArr, camBasis, Math.max(0.96, currentGameBlend))
+          directHandoffBlendLock = true
+        } else if (karaokeActive && prevStage === 'album_art' && currentGameBlend > 0.2) {
+          karaoke.adoptExternalPositions(posArr, metaArr, camBasis, Math.max(0.96, currentGameBlend))
+          directHandoffBlendLock = true
+        }
+
         if (hologramActive) {
-          if (karaokeReadyBehind) {
+          if (karaokeReadyBehind || albumArtWanted) {
             karaoke.syncBackgroundClock(musicTimeMs)
             useMusicStore.getState().syncKaraokePreview(karaoke.getPreview())
           }
 
-          const handedOffToKaraoke = particleHologram.step(
+          const hasUnderlyingPartyStage = karaokeHasStageGlyph || albumArtWanted
+          const handedOffToUnderlying = particleHologram.step(
             safeDelta,
             isActivelySpeaking || isThinking,
             music.bass,
@@ -407,16 +444,43 @@ export function SynapticSwarmPoints() {
             colArr,
             metaArr,
             camBasis,
-            karaokeHasStageGlyph,
+            hasUnderlyingPartyStage,
           )
 
-          if (handedOffToKaraoke && karaokeHasStageGlyph) {
-            // Zero-cloud-bounce handoff: Volume / Skip ▶▶ / Download Ring melts directly into 3D Karaoke!
+          if (handedOffToUnderlying && hasUnderlyingPartyStage) {
+            // Zero-cloud-bounce handoff: Volume / Skip ▶▶ / Download Ring melts straight into Album Art or Karaoke!
             hologramActive = false
-            karaokeActive = true
-            karaoke.adoptExternalPositions(posArr, metaArr, camBasis, Math.max(0.96, currentGameBlend))
+            if (albumArtWanted) {
+              albumArtActive = true
+              albumArt.adoptExternalPositions(posArr, metaArr, camBasis, Math.max(0.96, currentGameBlend))
+            } else {
+              karaokeActive = true
+              karaoke.adoptExternalPositions(posArr, metaArr, camBasis, Math.max(0.96, currentGameBlend))
+            }
             directHandoffBlendLock = true
           } else if (particleHologram.getVisualBlend() > 0.002) {
+            gamePosAttr.needsUpdate = true
+            gameColAttr.needsUpdate = true
+            gameMetaAttr.needsUpdate = true
+          }
+        }
+
+        if (albumArtActive) {
+          karaoke.syncBackgroundClock(musicTimeMs)
+          useMusicStore.getState().syncKaraokePreview(karaoke.getPreview())
+          albumArt.step(
+            safeDelta,
+            true,
+            music.bass,
+            music.mid,
+            music.treble,
+            exitProgress,
+            posArr,
+            colArr,
+            metaArr,
+            camBasis,
+          )
+          if (albumArt.getVisualBlend() > 0.002) {
             gamePosAttr.needsUpdate = true
             gameColAttr.needsUpdate = true
             gameMetaAttr.needsUpdate = true
@@ -443,22 +507,28 @@ export function SynapticSwarmPoints() {
           }
           useMusicStore.getState().syncKaraokePreview(karaoke.getPreview())
         }
+      } else if (albumArt.getVisualBlend() > 0) {
+        albumArt.resetBlend()
       }
 
       prevParticleStageRef.current = hologramActive
         ? 'hologram'
-        : karaokeActive
-          ? 'karaoke'
-          : 'cloud'
+        : albumArtActive
+          ? 'album_art'
+          : karaokeActive
+            ? 'karaoke'
+            : 'cloud'
     }
 
     const targetGameBlend = gameActive
       ? activeGame.getVisualBlend()
       : hologramActive
         ? particleHologram.getVisualBlend()
-        : karaokeActive
-          ? karaoke.getVisualBlend()
-          : 0
+        : albumArtActive
+          ? albumArt.getVisualBlend()
+          : karaokeActive
+            ? karaoke.getVisualBlend()
+            : 0
     const nextGameBlend = directHandoffBlendLock
       ? Math.max(currentGameBlend, targetGameBlend)
       : currentGameBlend + (targetGameBlend - currentGameBlend) * Math.min(1, safeDelta * 9.0)

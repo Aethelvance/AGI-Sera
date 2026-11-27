@@ -18,6 +18,12 @@ const LABEL_START = DIGIT_START + DIGIT_SLOT_SIZE * DIGIT_SLOTS // 5260
 const LABEL_SIZE = 1540
 const VOLUME_TOTAL = LABEL_START + LABEL_SIZE // 6800
 
+// Fixed particle slot layout for ZERO-SHUFFLE 3D Voice Imitation Countdown (7 -> 1 + draining ring + live RMS)
+const CD_RING_COUNT = 2600
+const CD_DIGIT_COUNT = 1900
+const CD_LABEL_START = CD_RING_COUNT + CD_DIGIT_COUNT // 4500
+const CD_TOTAL = CD_LABEL_START + LABEL_SIZE // 6040
+
 const DEFAULT_BASIS: CameraBasis = {
   rx: 1,
   ry: 0,
@@ -30,7 +36,14 @@ const DEFAULT_BASIS: CameraBasis = {
   fz: 1,
 }
 
-export type HologramMode = 'none' | 'volume' | 'skip_next' | 'skip_prev' | 'download' | 'leaderboard'
+export type HologramMode =
+  | 'none'
+  | 'volume'
+  | 'skip_next'
+  | 'skip_prev'
+  | 'download'
+  | 'leaderboard'
+  | 'voice_countdown'
 
 export interface LeaderboardHologramRow {
   readonly playerName: string
@@ -63,6 +76,12 @@ export class ParticleHologramEngine {
 
   private volumePercent = 100
   private smoothVolumePercent = 100
+  private countdownDigit = 7
+  private countdownProgress = 1
+  private countdownMicLevel = 0
+  private smoothCountdownMic = 0
+  private countdownDigitAge = 0
+  private countdownLabel = 'HABLA'
   private labelText = ''
   private lastRenderSignature = ''
   private glyphCount = 0
@@ -75,8 +94,14 @@ export class ParticleHologramEngine {
   private readonly barLocalPos = new Float32Array(BAR_TOTAL * 3)
   private readonly barFillNorm = new Float32Array(BAR_FILL_COUNT)
 
+  // Precomputed parametric countdown ring angles & radial jitter [0..1]
+  private readonly cdRingAngle = new Float32Array(CD_RING_COUNT)
+  private readonly cdRingNorm = new Float32Array(CD_RING_COUNT)
+  private readonly cdRingBand = new Float32Array(CD_RING_COUNT)
+
   // Cached single-character glyph local offsets (lazy-initialized once per char: '0'-'9', '%')
   private readonly charGlyphCache = new Map<string, Float32Array>()
+  private readonly bigDigitGlyphCache = new Map<string, Float32Array>()
   private readonly labelGlyphCache = new Map<string, Float32Array>()
 
   private ctx: CanvasRenderingContext2D | null = null
@@ -91,6 +116,18 @@ export class ParticleHologramEngine {
       this.curPos[i * 3 + 2] = (hash01(i * 3.11) - 0.5) * 1.4
     }
     this.initParametricVolumeBar()
+    this.initParametricCountdownRing()
+  }
+
+  private initParametricCountdownRing(): void {
+    for (let i = 0; i < CD_RING_COUNT; i++) {
+      const norm = i / CD_RING_COUNT
+      // Start at 12 o'clock (PI/2) and sweep clockwise so draining feels intuitive
+      this.cdRingNorm[i] = norm
+      this.cdRingAngle[i] = Math.PI * 0.5 - norm * Math.PI * 2
+      // Volumetric radial thickness (-1..1) across a crisp luminous ring band
+      this.cdRingBand[i] = (hash01(i * 3.71) - 0.5) * 2.0
+    }
   }
 
   private initParametricVolumeBar(): void {
@@ -218,6 +255,54 @@ export class ParticleHologramEngine {
     return out
   }
 
+  private getCountdownDigitGlyph(ch: string): Float32Array {
+    const cached = this.bigDigitGlyphCache.get(ch)
+    if (cached) return cached
+
+    const out = new Float32Array(CD_DIGIT_COUNT * 3)
+    const ctx = this.ensureCharCanvas()
+    if (!ctx) {
+      this.bigDigitGlyphCache.set(ch, out)
+      return out
+    }
+
+    const w = 160
+    const h = 192
+    ctx.clearRect(0, 0, w, h)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.font = '900 154px system-ui, -apple-system, "Segoe UI", sans-serif'
+    ctx.fillStyle = '#ffffff'
+    ctx.fillText(ch, w * 0.5, h * 0.52)
+
+    const img = ctx.getImageData(0, 0, w, h).data
+    const xs: number[] = []
+    const ys: number[] = []
+    for (let py = 0; py < h; py += 2) {
+      for (let px = 0; px < w; px += 2) {
+        if (img[(py * w + px) * 4 + 3] >= 110) {
+          xs.push(px)
+          ys.push(py)
+        }
+      }
+    }
+
+    const total = xs.length
+    if (total > 0) {
+      const scale = 0.0112
+      for (let i = 0; i < CD_DIGIT_COUNT; i++) {
+        const s = Math.min(total - 1, Math.floor((i * total) / CD_DIGIT_COUNT))
+        const i3 = i * 3
+        out[i3] = (xs[s] - w * 0.5 + (hash01(i * 1.9) - 0.5) * 1.5) * scale
+        out[i3 + 1] = (h * 0.5 - ys[s] + (hash01(i * 3.1) - 0.5) * 1.5) * scale
+        out[i3 + 2] = (hash01(i * 5.3) - 0.35) * 0.24
+      }
+    }
+
+    this.bigDigitGlyphCache.set(ch, out)
+    return out
+  }
+
   private getLabelGlyph(text: string): Float32Array {
     const cached = this.labelGlyphCache.get(text)
     if (cached) return cached
@@ -330,7 +415,12 @@ export class ParticleHologramEngine {
   /** Reseed newly activated slots when morphing directly between two hologram modes (e.g. Skip <-> Volume). */
   private bridgeModeCurPos(prevMode: HologramMode): void {
     if (prevMode === 'none') return
-    const prevCount = prevMode === 'volume' ? VOLUME_TOTAL : this.glyphCount
+    const prevCount =
+      prevMode === 'volume'
+        ? VOLUME_TOTAL
+        : prevMode === 'voice_countdown'
+          ? CD_TOTAL
+          : this.glyphCount
     if (prevCount <= 0 || prevCount >= GLYPH_BUDGET) return
     for (let i = prevCount; i < GLYPH_BUDGET; i++) {
       const src = Math.floor(((i - prevCount) * prevCount) / Math.max(1, GLYPH_BUDGET - prevCount))
@@ -340,6 +430,30 @@ export class ParticleHologramEngine {
       this.curPos[i3 + 1] = this.curPos[s3 + 1]
       this.curPos[i3 + 2] = this.curPos[s3 + 2]
     }
+  }
+
+  showVoiceCountdown(
+    secondsRemaining: number,
+    progress01: number,
+    personName: string,
+    micLevel: number,
+  ): void {
+    const nextDigit = Math.max(1, Math.min(9, Math.ceil(Math.max(0.01, secondsRemaining))))
+    if (this.mode !== 'voice_countdown') {
+      this.bridgeModeCurPos(this.mode)
+      this.countdownDigit = nextDigit
+      this.countdownDigitAge = 0
+      this.smoothCountdownMic = 0
+    } else if (nextDigit !== this.countdownDigit) {
+      this.countdownDigit = nextDigit
+      this.countdownDigitAge = 0
+    }
+    this.mode = 'voice_countdown'
+    this.countdownProgress = Math.max(0, Math.min(1, progress01))
+    this.countdownMicLevel = Math.max(0, Math.min(1, micLevel))
+    const cleanLabel = personName.trim().slice(0, 14).toUpperCase()
+    this.countdownLabel = cleanLabel ? `HABLA · ${cleanLabel}` : 'HABLA AHORA'
+    this.holdTimer = 0.75
   }
 
   showVolume(percent: number): void {
@@ -783,6 +897,187 @@ export class ParticleHologramEngine {
     }
   }
 
+  private stepParametricVoiceCountdown(
+    dt: number,
+    b: CameraBasis,
+    outPos: Float32Array,
+    outCol: Float32Array,
+    outMeta: Float32Array,
+  ): void {
+    this.countdownDigitAge += dt
+    this.smoothCountdownMic += (this.countdownMicLevel - this.smoothCountdownMic) * Math.min(1, dt * 16)
+
+    const prog = this.countdownProgress
+    const mic = this.smoothCountdownMic
+    const t = this.elapsed
+    const isFinalStretch = this.countdownDigit <= 2
+    const ringSpring = 1 - Math.exp(-16.0 * dt)
+    const digitSpring = 1 - Math.exp(-18.5 * dt)
+
+    const ringCenterY = 0.14
+    const baseRadius = 1.24
+    const ringHalfThick = 0.085 + mic * 0.035
+
+    // 1. Live Draining Circular Ring pulsing with microphone energy (0 .. CD_RING_COUNT - 1)
+    for (let i = 0; i < CD_RING_COUNT; i++) {
+      const i3 = i * 3
+      const i2 = i * 2
+      const norm = this.cdRingNorm[i]
+      const angle = this.cdRingAngle[i]
+      const band = this.cdRingBand[i]
+      const isLit = norm <= prog
+
+      const wave = isLit
+        ? Math.sin(angle * 18.0 - t * 9.0) * (0.025 + mic * 0.14) +
+          Math.cos(angle * 7.0 + t * 5.2) * (0.015 + mic * 0.07)
+        : 0
+      const rad = baseRadius + band * ringHalfThick + wave
+      const lx = Math.cos(angle) * rad
+      const ly = ringCenterY + Math.sin(angle) * rad
+      let lz = 0.4 + (hash01(i * 4.91) - 0.5) * 0.14
+
+      let r: number
+      let g: number
+      let bl: number
+      let sz: number
+      let al: number
+
+      if (isLit) {
+        const distToTip = Math.abs(prog - norm)
+        const isHotTip = distToTip < 0.028
+        const voiceBoost = 1.0 + mic * 0.42
+        if (isHotTip) {
+          r = 1.38
+          g = 1.42
+          bl = 1.45
+          lz += 0.18
+          sz = 1.18
+          al = 1.0
+        } else if (isFinalStretch) {
+          // Warm electric coral-gold urgency on final 2 seconds
+          const k = norm / Math.max(0.05, prog)
+          r = (1.18 + k * 0.18) * voiceBoost
+          g = (0.48 + (1 - k) * 0.48) * voiceBoost
+          bl = (0.82 - k * 0.32) * voiceBoost
+          lz += 0.08 + mic * 0.08
+          sz = 0.94 + mic * 0.18
+          al = 0.96
+        } else {
+          // Luminous emerald -> cyan -> electric sky gradient while recording
+          const k = norm / Math.max(0.05, prog)
+          r = (0.22 + k * 0.42) * voiceBoost
+          g = (1.16 - k * 0.14) * voiceBoost
+          bl = (0.86 + k * 0.44) * voiceBoost
+          lz += 0.08 + mic * 0.08
+          sz = 0.92 + mic * 0.16
+          al = 0.96
+        }
+      } else {
+        // Subtle recessed track showing elapsed portion of the 7s circle
+        r = 0.24
+        g = 0.34
+        bl = 0.54
+        lz -= 0.08
+        sz = 0.56
+        al = 0.18
+      }
+
+      const tx = lx * b.rx + ly * b.ux + lz * b.fx
+      const ty = lx * b.ry + ly * b.uy + lz * b.fy
+      const tz = lx * b.rz + ly * b.uz + lz * b.fz
+
+      this.curPos[i3] += (tx - this.curPos[i3]) * ringSpring
+      this.curPos[i3 + 1] += (ty - this.curPos[i3 + 1]) * ringSpring
+      this.curPos[i3 + 2] += (tz - this.curPos[i3 + 2]) * ringSpring
+
+      outPos[i3] = this.curPos[i3]
+      outPos[i3 + 1] = this.curPos[i3 + 1]
+      outPos[i3 + 2] = this.curPos[i3 + 2]
+      outCol[i3] = r
+      outCol[i3 + 1] = g
+      outCol[i3 + 2] = bl
+      outMeta[i2] = sz
+      outMeta[i2 + 1] = al
+    }
+
+    // 2. Giant Liquid-Morphing Center Countdown Digit ('7' -> '1') with elastic tick pulse
+    const digitGlyph = this.getCountdownDigitGlyph(String(this.countdownDigit))
+    const tickPop = 1.0 + 0.15 * Math.exp(-this.countdownDigitAge * 7.5) + mic * 0.08
+    for (let k = 0; k < CD_DIGIT_COUNT; k++) {
+      const pIdx = CD_RING_COUNT + k
+      const p3 = pIdx * 3
+      const p2 = pIdx * 2
+      const k3 = k * 3
+
+      const lx = digitGlyph[k3] * tickPop
+      const ly = ringCenterY + digitGlyph[k3 + 1] * tickPop
+      const lz = 0.54 + digitGlyph[k3 + 2] + Math.sin(t * 5.0 + k * 0.03) * 0.02
+
+      const tx = lx * b.rx + ly * b.ux + lz * b.fx
+      const ty = lx * b.ry + ly * b.uy + lz * b.fy
+      const tz = lx * b.rz + ly * b.uz + lz * b.fz
+
+      this.curPos[p3] += (tx - this.curPos[p3]) * digitSpring
+      this.curPos[p3 + 1] += (ty - this.curPos[p3 + 1]) * digitSpring
+      this.curPos[p3 + 2] += (tz - this.curPos[p3 + 2]) * digitSpring
+
+      outPos[p3] = this.curPos[p3]
+      outPos[p3 + 1] = this.curPos[p3 + 1]
+      outPos[p3 + 2] = this.curPos[p3 + 2]
+
+      if (isFinalStretch) {
+        outCol[p3] = 1.36
+        outCol[p3 + 1] = 0.92 + mic * 0.25
+        outCol[p3 + 2] = 0.72
+      } else {
+        outCol[p3] = 0.96 + mic * 0.22
+        outCol[p3 + 1] = 1.32 + mic * 0.12
+        outCol[p3 + 2] = 1.24
+      }
+      outMeta[p2] = 1.02
+      outMeta[p2 + 1] = 0.99
+    }
+
+    // 3. Bottom Particle Label ('HABLA · CARLOS')
+    const labelPts = this.getLabelGlyph(this.countdownLabel)
+    for (let k = 0; k < LABEL_SIZE; k++) {
+      const pIdx = CD_LABEL_START + k
+      const p3 = pIdx * 3
+      const p2 = pIdx * 2
+      const k3 = k * 3
+
+      const lx = labelPts[k3]
+      // getLabelGlyph already has -0.78 Y offset; shift down cleanly below the 1.24-radius ring
+      const ly = labelPts[k3 + 1] - 0.72
+      const lz = 0.4 + labelPts[k3 + 2]
+
+      const tx = lx * b.rx + ly * b.ux + lz * b.fx
+      const ty = lx * b.ry + ly * b.uy + lz * b.fy
+      const tz = lx * b.rz + ly * b.uz + lz * b.fz
+
+      this.curPos[p3] += (tx - this.curPos[p3]) * ringSpring
+      this.curPos[p3 + 1] += (ty - this.curPos[p3 + 1]) * ringSpring
+      this.curPos[p3 + 2] += (tz - this.curPos[p3 + 2]) * ringSpring
+
+      outPos[p3] = this.curPos[p3]
+      outPos[p3 + 1] = this.curPos[p3 + 1]
+      outPos[p3 + 2] = this.curPos[p3 + 2]
+
+      outCol[p3] = isFinalStretch ? 1.24 : 0.45
+      outCol[p3 + 1] = isFinalStretch ? 0.76 : 1.18
+      outCol[p3 + 2] = isFinalStretch ? 0.88 : 1.12
+      outMeta[p2] = 0.84
+      outMeta[p2 + 1] = 0.9
+    }
+
+    // 4. All remaining particles stay cleanly inside Sera's rimless living nebula
+    for (let i = CD_TOTAL; i < PARTICLE_COUNT; i++) {
+      const i2 = i * 2
+      outMeta[i2] = 1.0
+      outMeta[i2 + 1] = -1.0
+    }
+  }
+
   /**
    * Steps the active 3D particle hologram.
    * Returns `true` when the hologram just expired AND `directHandoffToUnderlying` is true so the
@@ -826,7 +1121,10 @@ export class ParticleHologramEngine {
       }
     }
 
-    const hasContent = this.mode === 'volume' || (this.mode !== 'none' && this.glyphCount > 0)
+    const hasContent =
+      this.mode === 'volume' ||
+      this.mode === 'voice_countdown' ||
+      (this.mode !== 'none' && this.glyphCount > 0)
     if (!hasContent && directHandoffToUnderlying) {
       // Hand off immediately to underlying 3D Karaoke without fading visualBlend down to 0!
       this.visualBlend = 0
@@ -843,6 +1141,10 @@ export class ParticleHologramEngine {
 
     if (this.mode === 'volume') {
       this.stepParametricVolume(dt, bass, cameraBasis, outPos, outCol, outMeta)
+      return false
+    }
+    if (this.mode === 'voice_countdown') {
+      this.stepParametricVoiceCountdown(dt, cameraBasis, outPos, outCol, outMeta)
       return false
     }
 

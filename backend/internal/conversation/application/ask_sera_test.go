@@ -25,6 +25,7 @@ func (f fakeLLM) StreamReply(
 	gameState domain.LiveGameState,
 	includeGamePrompt bool,
 	_ bool,
+	_ string,
 	tools domain.ToolExecutorPort,
 	onToken func(delta string) error,
 	onAction func(action domain.ClientAction) error,
@@ -214,5 +215,184 @@ func TestAskSeraJevGatesCasualIntroVsGameStartAndFallsBackCleanly(t *testing.T) 
 	}
 	if len(seenTools) != 0 {
 		t.Fatalf("mid-game joke must expose 0 tools, got %v", seenTools)
+	}
+}
+
+type voiceCaptureTools struct{}
+
+func (voiceCaptureTools) Definitions() []domain.ToolDefinition {
+	return []domain.ToolDefinition{
+		{Name: "start_voice_imitation"},
+		{Name: "reset_voice"},
+	}
+}
+
+func (voiceCaptureTools) Execute(_ context.Context, call domain.ToolCall) (domain.ToolExecutionResult, error) {
+	return domain.ToolExecutionResult{ToolCallID: call.ID, Name: call.Name, OutputJSON: `{"ok":true}`}, nil
+}
+
+func TestVoiceImitationRoutingAndImmediateResetVoice(t *testing.T) {
+	emptyVerdict := domain.GameRouteVerdict{}
+
+	// 1. User says "imita mi voz" without a name -> prompt asks for name, start_voice_imitation NOT exposed yet
+	promptNoName, wants1, allowStart, allowReset := resolveVoiceImitationRouting("Sera, imita mi voz", "", "", "", emptyVerdict)
+	if promptNoName == "" || !wants1 || allowStart || allowReset {
+		t.Fatalf("without name must ask first: promptEmpty=%v wants=%v allowStart=%v allowReset=%v", promptNoName == "", wants1, allowStart, allowReset)
+	}
+
+	// 1b. Spanish Whisper typo "A ver, Sera, Imitate vos" still triggers voice imitation cleanly!
+	_, wantsTypo, _, _ := resolveVoiceImitationRouting("A ver, Sera, Imitate vos", "", "", "", emptyVerdict)
+	if !wantsTypo {
+		t.Fatalf("Whisper typo 'Imitate vos' must still trigger voice imitation")
+	}
+
+	// 2. User answers "A mí mismo, Luis" after Sera asked "¿A quién quieres que imite?" -> start_voice_imitation exposed!
+	_, _, allowStartWho, _ := resolveVoiceImitationRouting("A mí mismo, Luis", "¿A quién quieres que imite primero?", "", "", emptyVerdict)
+	if !allowStartWho {
+		t.Fatalf("replying 'A mí mismo, Luis' after '¿A quién quieres que imite?' must expose start_voice_imitation")
+	}
+
+	// 2b. JEV remembers name from recent turns when user follows up with "Imítame, Sera" -> start_voice_imitation exposed!
+	_, _, allowStartJev, _ := resolveVoiceImitationRouting("Imítame, Sera", "Genial", "", "", domain.GameRouteVerdict{
+		WantsVoiceImitation: 0.94,
+		HasImitationName:    0.92,
+	})
+	if !allowStartJev {
+		t.Fatalf("JEV wants_voice_imitation + has_imitation_name must expose start_voice_imitation")
+	}
+
+	// 3. Casual chat has ZERO voice prompt bloat & ZERO voice tools
+	casualPrompt, _, casualStart, casualReset := resolveVoiceImitationRouting("Hola, qué tal tu día?", "Todo bien por aquí", "", "", emptyVerdict)
+	if casualPrompt != "" || casualStart || casualReset {
+		t.Fatalf("casual chat must have zero voice prompt/tools: prompt=%q start=%v reset=%v", casualPrompt, casualStart, casualReset)
+	}
+
+	// 3b. Active imitation + normal request ("A ver Sera, di un poema") must NEVER expose reset_voice!
+	_, _, _, poemReset := resolveVoiceImitationRouting(
+		"A ver Sera, di un poema",
+		"¡Ya soy Luis! ¿Qué te parece? ¿Sigo hablando así o quieres que regrese a mi voz normal?",
+		"Luis",
+		"",
+		emptyVerdict,
+	)
+	if poemReset {
+		t.Fatalf("normal prompt during active imitation must NOT expose reset_voice")
+	}
+
+	// 3c. Active imitation + "quédate así" must NOT expose reset_voice (even if JEV were noisy)!
+	_, _, _, keepReset := resolveVoiceImitationRouting(
+		"No, quédate así",
+		"¡Ya soy Luis! ¿Quieres que regrese a mi voz normal?",
+		"Luis",
+		"",
+		domain.GameRouteVerdict{WantsVoiceReset: 0.8},
+	)
+	if keepReset {
+		t.Fatalf("explicit keep-imitation reply must NOT expose reset_voice")
+	}
+
+	// 3d. Active imitation + short "sí, porfa" right after Sera asked MUST expose reset_voice!
+	_, _, _, confirmReset := resolveVoiceImitationRouting(
+		"Sí, porfa",
+		"¡Ya soy Luis! ¿Qué te parece? ¿Sigo hablando así o quieres que regrese a mi voz normal?",
+		"Luis",
+		"",
+		emptyVerdict,
+	)
+	if !confirmReset {
+		t.Fatalf("short affirmative reply after Sera asked to reset MUST expose reset_voice")
+	}
+
+	// 3e. Active imitation + explicit reset at any later turn MUST expose reset_voice!
+	_, _, _, explicitReset := resolveVoiceImitationRouting(
+		"Bueno ya deja de imitarme",
+		"Aquí tienes tu poema...",
+		"Luis",
+		"",
+		emptyVerdict,
+	)
+	if !explicitReset {
+		t.Fatalf("explicit reset phrase must expose reset_voice")
+	}
+
+	// 3f. Voice imitation turn vetoes accidental game-start prompt injection (e.g. "A mí mismo, Luis")
+	dec := resolveGameRouting(
+		context.Background(),
+		fakeGameRouter{verdict: domain.GameRouteVerdict{
+			WantsToStartGame:      0.80,
+			HasProvidedPlayerName: 0.97,
+			WantsVoiceImitation:   0.94,
+			HasImitationName:      0.95,
+			Source:                "jev",
+		}},
+		domain.GameRouteInput{
+			UserMessage:          "A mí mismo, Luis",
+			LastAssistantMessage: "¿A quién quieres que imite?",
+		},
+		"",
+	)
+	if dec.InjectGamePrompt || dec.AllowStartGameTool || !dec.AllowStartVoiceImitation {
+		t.Fatalf("voice imitation must veto game prompt & expose start_voice_imitation: %+v", dec)
+	}
+
+	// 3g. Explicit score question ("¿Cuál es el puntaje de Tank?") exposes get_leaderboard even if JEV is borderline (0.46)
+	decLb := resolveGameRouting(
+		context.Background(),
+		fakeGameRouter{verdict: domain.GameRouteVerdict{
+			IsGameRelated:           0.98,
+			HasChosenGame:           0.99,
+			WantsToCheckLeaderboard: 0.46,
+			Source:                  "jev",
+		}},
+		domain.GameRouteInput{
+			UserMessage: "Hola Sera, ¿Cuál es el puntaje de Tank?",
+		},
+		"",
+	)
+	if !decLb.AllowLeaderboardTool || !decLb.InjectGamePrompt {
+		t.Fatalf("score question must expose get_leaderboard: %+v", decLb)
+	}
+
+	// 3h. While imitation is already active, a stray residual utterance ("¿Entendé?") must NOT re-trigger start_voice_imitation!
+	_, _, strayStart, _ := resolveVoiceImitationRouting(
+		"¿Entendé?",
+		"¡Ya soy Luis el Pro!",
+		"Luis el Pro",
+		"",
+		domain.GameRouteVerdict{WantsVoiceImitation: 0.92, HasImitationName: 0.98},
+	)
+	if strayStart {
+		t.Fatalf("residual utterance while imitation is active must NOT re-trigger start_voice_imitation")
+	}
+
+	// 4. When voice_imitation_reset action fires during a turn, TTS immediately switches back to Sera's default voice!
+	uc := NewAskSeraUseCase(
+		fakeLLM{
+			tokens:  []string{"Listo, ya volví a mi voz normal."},
+			actions: []domain.ClientAction{{Type: "voice_imitation_reset"}},
+		},
+		fakeTTS{},
+		domain.SpeechOptions{Voice: "hutao_jp_warm", Lang: "es", Speed: 1.0},
+		nil,
+		voiceCaptureTools{},
+		nil,
+		fakeGameRouter{verdict: domain.GameRouteVerdict{Source: "jev"}},
+	)
+	var audioVoiceIDs []string
+	err := uc.Execute(context.Background(), AskSeraInput{
+		Prompt:            "Sí, vuelve a tu voz normal",
+		Voice:             "imitate_carlos_123",
+		ImitatedVoiceName: "Carlos",
+	}, func(ev domain.StreamEvent) error {
+		if ev.Type == domain.EventAudio {
+			audioVoiceIDs = append(audioVoiceIDs, ev.VoiceID)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if len(audioVoiceIDs) == 0 || audioVoiceIDs[0] != "hutao_jp_warm" {
+		t.Fatalf("expected immediate fallback to hutao_jp_warm on reset_voice turn, got %v", audioVoiceIDs)
 	}
 }

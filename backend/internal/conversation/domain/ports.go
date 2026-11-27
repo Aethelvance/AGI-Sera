@@ -12,6 +12,7 @@ type LLMGatewayPort interface {
 		gameState LiveGameState,
 		includeGamePrompt bool,
 		includeMusicPrompt bool,
+		voiceImitationPrompt string,
 		tools ToolExecutorPort,
 		onToken func(delta string) error,
 		onAction func(action ClientAction) error,

@@ -236,6 +236,7 @@ func main() {
 		turnGateUseCase,
 		leaderboardUseCase,
 		musicUseCase,
+		cfg.TTSURL,
 		cfg.STTURL,
 		jevClient.Configured(),
 		cfg.CORSOrigin,

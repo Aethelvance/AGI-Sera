@@ -33,13 +33,16 @@ export function SeraChatBar() {
   const micStatus = useVoiceStore((state) => state.micStatus)
   const wsConnected = useVoiceStore((state) => state.wsConnected)
   const isHearingSpeech = useVoiceStore((state) => state.isHearingSpeech)
+  const isRecordingImitation = useVoiceStore((state) => state.isRecordingImitation)
   const waitingMore = useVoiceStore((state) => state.waitingMore)
   const liveTranscript = useVoiceStore((state) => state.liveTranscript)
+  const lastSentTranscript = useVoiceStore((state) => state.lastSentTranscript)
   const lastVerdict = useVoiceStore((state) => state.lastVerdict)
   const voiceError = useVoiceStore((state) => state.errorMessage)
   const toggleMic = useVoiceStore((state) => state.toggleMic)
   const stopMic = useVoiceStore((state) => state.stopMic)
   const musicMode = useMusicStore((state) => state.mode)
+  const djBoothPhase = useMusicStore((state) => state.djBoothPhase)
   const wakeFromMusicMode = useMusicStore((state) => state.wakeFromMusicMode)
 
   const handleMicClick = () => {
@@ -87,6 +90,22 @@ export function SeraChatBar() {
 
   const subtitle = stream.currentSentence ?? previewSubtitle
   const activeError = errorMessage ?? voiceError
+
+  const isBoothListening = musicMode === 'music_mode' && djBoothPhase === 'listening'
+  const isActivelyHearing =
+    !isRecordingImitation &&
+    ((isMicActive && (isHearingSpeech || waitingMore || liveTranscript.trim().length > 0)) ||
+      isBoothListening)
+  const showVoiceFeedbackPill =
+    !isRecordingImitation && (isActivelyHearing || lastSentTranscript.length > 0)
+  const voiceFeedbackText = liveTranscript.trim()
+    ? liveTranscript.trim()
+    : isBoothListening
+      ? 'Escuchándote…'
+      : isActivelyHearing
+        ? 'Escuchando…'
+        : lastSentTranscript
+  const isSentConfirmation = !isActivelyHearing && lastSentTranscript.length > 0
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -174,16 +193,29 @@ export function SeraChatBar() {
           </p>
         )}
 
-        {/* Real-time user voice transcript (only in optional C debug HUD) */}
-        {showHud && (liveTranscript || (isMicActive && isHearingSpeech)) && (
+        {/* Unified green live-voice feedback pill (above Sera's subtitles, never overlaps them!) */}
+        {showVoiceFeedbackPill && (
           <div
-            aria-live="off"
-            className="max-w-xl rounded-2xl border border-white/12 bg-white/[0.05] px-4 py-1.5 text-center text-xs text-[#F4F6FA] backdrop-blur-md"
+            role="status"
+            aria-live="polite"
+            className="flex max-w-[min(32rem,calc(100vw-2rem))] items-center gap-2 rounded-full border border-emerald-400/20 bg-black/58 px-3.5 py-1.5 text-xs text-[#F4F6FA]/92 shadow-[0_6px_24px_rgba(0,0,0,0.65)] backdrop-blur-md transition-opacity duration-300"
           >
-            <span className="mr-2 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400 align-middle" aria-hidden="true" />
-            <span className="text-[#8A94A6]">Tú: </span>
-            <span>{liveTranscript || 'Escuchando…'}</span>
-            {waitingMore && <span className="ml-1.5 text-[#8A94A6]">(esperando…)</span>}
+            {isSentConfirmation ? (
+              <span aria-hidden="true" className="text-[11px] font-semibold text-emerald-400">
+                ✓
+              </span>
+            ) : (
+              <span className="relative flex h-2 w-2 shrink-0 items-center justify-center" aria-hidden="true">
+                {isHearingSpeech && (
+                  <span className="absolute h-3 w-3 animate-ping rounded-full bg-emerald-400/60" />
+                )}
+                <span className="relative h-2 w-2 rounded-full bg-emerald-400" />
+              </span>
+            )}
+            <span className="truncate">{voiceFeedbackText}</span>
+            {waitingMore && !isSentConfirmation && (
+              <span className="shrink-0 text-[10px] text-white/50">(esperando…)</span>
+            )}
           </div>
         )}
 

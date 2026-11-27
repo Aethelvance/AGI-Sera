@@ -272,10 +272,12 @@ func (uc *ManageMusicUseCase) CurateDJSet(
 	}
 	candidates := domain.SelectTopMoodCandidates(tracks, profiles, criteria, poolLimit)
 
-	// Ensure requested lead artist (e.g. "De La Rose") is present in candidates even if tagged under another macro-vibe
+	// Ensure requested lead artist (e.g. "De La Rose", "Tiago PZK") is present in candidates even if tagged under another macro-vibe
+	leadPinnedID := ""
 	if strings.TrimSpace(criteria.LeadArtist) != "" {
 		leadTracks := domain.FindTracksByArtist(criteria.LeadArtist, tracks)
 		if len(leadTracks) > 0 {
+			leadPinnedID = leadTracks[0].ID
 			hasLead := false
 			for _, c := range candidates {
 				if c.Track.ID == leadTracks[0].ID {
@@ -339,6 +341,24 @@ func (uc *ManageMusicUseCase) CurateDJSet(
 				chosenPool = passedStrict
 			} else if len(passedRelaxed) >= minTarget {
 				chosenPool = passedRelaxed
+			}
+			// Preserve explicitly requested lead_artist track even if JEV scored it below threshold
+			if leadPinnedID != "" {
+				foundLead := false
+				for _, c := range chosenPool {
+					if c.Track.ID == leadPinnedID {
+						foundLead = true
+						break
+					}
+				}
+				if !foundLead {
+					for _, c := range candidates {
+						if c.Track.ID == leadPinnedID {
+							chosenPool = append([]domain.VibeCandidate{c}, chosenPool...)
+							break
+						}
+					}
+				}
 			}
 			sort.SliceStable(chosenPool, func(i, j int) bool {
 				si := chosenPool[i].JEVScore*0.80 + minFloat(1.0, chosenPool[i].LocalScore/10.0)*0.20

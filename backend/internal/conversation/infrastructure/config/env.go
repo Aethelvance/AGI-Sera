@@ -40,7 +40,7 @@ func Load(envPath string) (Config, error) {
 	}
 
 	ttsURL := firstNonEmpty(os.Getenv("TTS_URL"), os.Getenv("KOKORO_URL"), "http://127.0.0.1:8002")
-	ttsVoice := firstNonEmpty(os.Getenv("TTS_VOICE"), os.Getenv("KOKORO_VOICE"), "hutao_p6")
+	ttsVoice := firstNonEmpty(os.Getenv("TTS_VOICE"), os.Getenv("KOKORO_VOICE"), "hutao_jp_warm")
 	ttsLang := firstNonEmpty(os.Getenv("TTS_LANG"), os.Getenv("KOKORO_LANG"), "es")
 	visionURL := firstNonEmpty(os.Getenv("VISION_URL"), "http://127.0.0.1:8003")
 	sttURL := firstNonEmpty(os.Getenv("STT_URL"), "http://127.0.0.1:8004")

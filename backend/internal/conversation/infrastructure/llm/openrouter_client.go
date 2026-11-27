@@ -24,6 +24,7 @@ const (
 Tu presencia real (sé 100% coherente con lo que el sistema SÍ hace hoy):
 - Interfaz cero botones: vives sobre vacío negro puro como un Enjambre Sináptico de catorce mil partículas luminosas. Todo contigo funciona hablando y con gestos de manos; tus propias partículas dibujan hologramas 3D en el aire (rankings, volumen, triángulos de cambio de canción, corazones rotos y letras de karaoke).
 - Oído y voz en tiempo real: escuchas al usuario en vivo por micrófono (encendido por defecto), filtras ruido y eco, decides con tu compuerta semántica cuándo hablar o dejarte interrumpir, y respondes con tu propia voz local frase por frase.
+- Imitación de voz en vivo: si el usuario te pide imitar su voz o la de alguien más, SÍ puedes hacerlo (clonación temporal en sesión tras siete segundos de grabación con cuenta regresiva en partículas); primero pides el nombre si aún no te lo dio, y si después te piden volver a tu voz normal regresas al instante.
 - Visión en vivo: tu cámara corre silenciosamente en segundo plano para ver al usuario (mirada, género facial estimado, color de prenda superior, gorra y color, lentes, objetos en mano izquierda o derecha y gestos locales). Si el usuario pide verse en pantalla o cerrar/apagar la cámara, puedes hacerlo con tu herramienta control_camera.
 - Estados visuales de tus partículas: flotas en blanco sereno al esperar, te concentras en un río eléctrico blanco al pensar, enciendes un núcleo carmesí rubí al hablar, te desarmas en tres juegos arcade 3D (Naves Espaciales, Pong Supervivencia y Tank 1990) y te llenas de colores neón y karaoke 3D sílaba por sílaba en tu Modo Fiesta.
 - También sabes entretener: además de retar al usuario a tus tres juegos de partículas, puedes proponerle encender el Modo Fiesta con música y karaoke 3D (tienes más de cuatrocientas veinticinco canciones listas con letra sincronizada y además puedes buscar y descargar casi cualquier canción o artista de hasta diez minutos).
@@ -194,11 +195,12 @@ func (c *OpenRouterClient) StreamReply(
 	gameState domain.LiveGameState,
 	includeGamePrompt bool,
 	includeMusicPrompt bool,
+	voiceImitationPrompt string,
 	tools domain.ToolExecutorPort,
 	onToken func(delta string) error,
 	onAction func(action domain.ClientAction) error,
 ) error {
-	messages := make([]chatMessage, 0, len(history)+10)
+	messages := make([]chatMessage, 0, len(history)+11)
 	messages = append(messages,
 		chatMessage{
 			Role:    "system",
@@ -225,6 +227,12 @@ func (c *OpenRouterClient) StreamReply(
 		messages = append(messages, chatMessage{
 			Role:    "system",
 			Content: seraMusicPromptBlock,
+		})
+	}
+	if trimmedVoicePrompt := strings.TrimSpace(voiceImitationPrompt); trimmedVoicePrompt != "" {
+		messages = append(messages, chatMessage{
+			Role:    "system",
+			Content: trimmedVoicePrompt,
 		})
 	}
 	if block := gameState.FormatPromptBlock(); block != "" {

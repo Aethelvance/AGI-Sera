@@ -70,6 +70,8 @@ export class SseConversationAdapter implements ConversationPort {
         ...(extras?.gameCallout ? { gameCallout: extras.gameCallout } : {}),
         ...(extras?.djContext ? { djContext: extras.djContext } : {}),
         ...(extras?.facialExpression ? { facialExpression: extras.facialExpression } : {}),
+        ...(extras?.voice ? { voice: extras.voice } : {}),
+        ...(extras?.imitatedVoiceName ? { imitatedVoiceName: extras.imitatedVoiceName } : {}),
       }),
       signal,
     })

@@ -11,6 +11,7 @@ import type { MusicControlAction } from '../../../music/domain/MusicTypes'
 import { useMusicStore } from '../../../music/infrastructure/state/useMusicStore'
 import { readFacialExpressionState } from '../../../vision/infrastructure/state/gestureBridge'
 import { useVisionStore } from '../../../vision/infrastructure/state/useVisionStore'
+import { triggerVoiceImitationStart } from '../../../voice/infrastructure/state/voiceImitationBridge'
 import { AskSeraUseCase } from '../../application/AskSeraUseCase'
 import { IDLE_AUDIO_STREAM_SNAPSHOT } from '../../domain/AudioStreamPort'
 import type { AudioStreamSnapshot } from '../../domain/AudioStreamPort'
@@ -103,8 +104,24 @@ function dispatchSeraClientAction(action: ClientActionEvent): void {
     if (musicAction) {
       useMusicStore.getState().handleSeraControlAction(musicAction, payload)
     }
+    return
+  }
+
+  if (action.type === 'voice_imitation_start') {
+    const rawName = typeof payload.name === 'string' ? payload.name.trim() : ''
+    const durationSec = typeof payload.durationSec === 'number' && payload.durationSec > 0 ? payload.durationSec : 7
+    if (rawName) {
+      triggerVoiceImitationStart(rawName, durationSec)
+    }
+    return
+  }
+
+  if (action.type === 'voice_imitation_reset') {
+    useAvatarStore.getState().setActiveVoiceOverride(null, null)
   }
 }
+
+export type VoiceImitationPhase = 'idle' | 'armed' | 'recording' | 'cloning'
 
 interface AvatarStoreState {
   mode: AvatarMode
@@ -115,9 +132,15 @@ interface AvatarStoreState {
   errorMessage: string | null
   lastUserActivityAt: number
   sessionMood: SessionMoodSnapshot | null
+  // Ephemeral in-memory-only cloned voice override (never persisted -> page reload always restores Sera's default voice)
+  activeVoiceOverride: string | null
+  imitatedVoiceName: string | null
+  voiceImitationPhase: VoiceImitationPhase
   motion: SwarmMotionParams
   visual: SwarmVisualConfig
   setMode: (mode: AvatarMode) => void
+  setActiveVoiceOverride: (voiceId: string | null, imitatedName: string | null) => void
+  setVoiceImitationPhase: (phase: VoiceImitationPhase) => void
   setMotion: (partial: Partial<SwarmMotionParams>) => void
   setVisual: (partial: Partial<SwarmVisualConfig>) => void
   resetVisual: () => void
@@ -138,14 +161,14 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
       lastSeraSpeechEndedAt = Date.now()
     }
     wasStreamPlaying = isNowPlaying
-    const { isRequesting } = get()
+    const { isRequesting, voiceImitationPhase } = get()
     set({
       stream: snapshot,
       previewSubtitle: snapshot.currentSentence ?? (isRequesting ? get().previewSubtitle : null),
       mode:
         isNowPlaying
           ? 'speaking'
-          : isRequesting
+          : isRequesting || voiceImitationPhase === 'cloning'
             ? 'thinking'
             : 'idle',
     })
@@ -160,6 +183,9 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
     errorMessage: null,
     lastUserActivityAt: 0,
     sessionMood: null,
+    activeVoiceOverride: null,
+    imitatedVoiceName: null,
+    voiceImitationPhase: 'idle',
     motion: DEFAULT_SWARM_MOTION,
     visual: DEFAULT_SWARM_VISUAL,
 
@@ -168,6 +194,25 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
         set({ mode })
       }
     },
+
+    setActiveVoiceOverride: (voiceId, imitatedName) =>
+      set({
+        activeVoiceOverride: voiceId,
+        imitatedVoiceName: imitatedName,
+      }),
+
+    setVoiceImitationPhase: (phase) =>
+      set((state) => ({
+        voiceImitationPhase: phase,
+        mode:
+          phase === 'cloning'
+            ? 'thinking'
+            : state.stream.status === 'playing'
+              ? 'speaking'
+              : state.isRequesting
+                ? 'thinking'
+                : 'idle',
+      })),
 
     setMotion: (partial) =>
       set((state) => ({
@@ -261,15 +306,19 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           undefined,
           undefined,
           liveGameContext,
-          useGameStore.getState().lastPlayerName || undefined,
+          useGameStore.getState().lastPlayerName || get().imitatedVoiceName || undefined,
           (() => {
             const face = readFacialExpressionState()
             const hasFace =
               face.calibrated && face.state !== 'neutro' && face.confidence >= 0.55
-            if (!djContext && !hasFace) return undefined
+            const voice = get().activeVoiceOverride || undefined
+            const imitatedVoiceName = get().imitatedVoiceName || undefined
+            if (!djContext && !hasFace && !voice && !imitatedVoiceName) return undefined
             return {
               ...(djContext ? { djContext } : {}),
               ...(hasFace ? { facialExpression: face } : {}),
+              ...(voice ? { voice } : {}),
+              ...(imitatedVoiceName ? { imitatedVoiceName } : {}),
             }
           })(),
         )
@@ -299,7 +348,13 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
 
     triggerProactive: async (trigger, extrasOrTitle) => {
       const current = get()
-      if (current.isRequesting || current.stream.status === 'playing' || current.mode !== 'idle') {
+      const isVoiceReveal =
+        trigger === 'voice_imitation_ready' || trigger === 'voice_imitation_failed'
+      if (
+        current.isRequesting ||
+        current.stream.status === 'playing' ||
+        (!isVoiceReveal && current.mode !== 'idle')
+      ) {
         return
       }
       // For spontaneous in-game callouts, leave a short natural breath after her previous speech
@@ -308,10 +363,21 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
         return
       }
 
-      const extras: ProactiveContextExtras | undefined =
+      const rawExtras: ProactiveContextExtras | undefined =
         typeof extrasOrTitle === 'string'
           ? { lyricsReadyTitle: extrasOrTitle }
           : extrasOrTitle
+      const voice = rawExtras?.voice ?? current.activeVoiceOverride ?? undefined
+      const imitatedVoiceName =
+        rawExtras?.imitatedVoiceName ?? current.imitatedVoiceName ?? undefined
+      const extras: ProactiveContextExtras | undefined =
+        rawExtras || voice || imitatedVoiceName
+          ? {
+              ...rawExtras,
+              ...(voice ? { voice } : {}),
+              ...(imitatedVoiceName ? { imitatedVoiceName } : {}),
+            }
+          : undefined
 
       const controller = new AbortController()
       activeAbortController = controller
@@ -440,6 +506,17 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           controller.signal,
           'game_over',
           result,
+          undefined,
+          undefined,
+          (() => {
+            const voice = get().activeVoiceOverride || undefined
+            const imitatedVoiceName = get().imitatedVoiceName || undefined
+            if (!voice && !imitatedVoiceName) return undefined
+            return {
+              ...(voice ? { voice } : {}),
+              ...(imitatedVoiceName ? { imitatedVoiceName } : {}),
+            }
+          })(),
         )
       } catch {
         // Ignore abort / transient errors on game-over voice commentary
