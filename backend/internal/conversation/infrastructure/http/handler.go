@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	authapp "agi-sera/backend/internal/auth/application"
 	"agi-sera/backend/internal/conversation/application"
 	"agi-sera/backend/internal/conversation/domain"
 	lbapp "agi-sera/backend/internal/leaderboard/application"
@@ -26,6 +27,7 @@ type Handler struct {
 	turnGate      *turnapp.EvaluateTurnUseCase
 	leaderboard   *lbapp.ManageLeaderboardUseCase
 	music         *musicapp.ManageMusicUseCase
+	auth          *authapp.AuthService
 	ttsURL        string
 	sttURL        string
 	jevConfigured bool
@@ -98,6 +100,10 @@ func NewHandler(
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.handleHealth)
+	mux.HandleFunc("GET /api/v1/auth/session", h.handleAuthSession)
+	mux.HandleFunc("POST /api/v1/auth/request-code", h.handleAuthRequestCode)
+	mux.HandleFunc("POST /api/v1/auth/verify-code", h.handleAuthVerifyCode)
+	mux.HandleFunc("POST /api/v1/auth/logout", h.handleAuthLogout)
 	mux.HandleFunc("POST /api/v1/conversation/ask", h.handleAsk)
 	mux.HandleFunc("GET /api/v1/conversation/mood", h.handleMood)
 	mux.HandleFunc("GET /api/v1/vision/health", h.handleVisionHealth)
@@ -117,12 +123,30 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/music/tracks/{id}", h.handleMusicDelete)
 	mux.HandleFunc("GET /api/v1/voice/ws", h.handleVoiceWS)
 	mux.HandleFunc("POST /api/v1/voice/imitate", h.handleVoiceImitate)
-	return h.withCORS(mux)
+	return h.withCORS(h.withAuth(mux))
+}
+
+func (h *Handler) allowedCORSOrigin(origin string) string {
+	trimmed := strings.TrimSpace(origin)
+	if trimmed == "" {
+		return h.corsOrigin
+	}
+	if trimmed == h.corsOrigin ||
+		trimmed == "https://aethelvance.com" ||
+		strings.HasSuffix(trimmed, ".aethelvance.com") ||
+		strings.HasSuffix(trimmed, ".trycloudflare.com") ||
+		strings.HasPrefix(trimmed, "http://localhost:") ||
+		strings.HasPrefix(trimmed, "http://127.0.0.1:") {
+		return trimmed
+	}
+	return h.corsOrigin
 }
 
 func (h *Handler) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", h.corsOrigin)
+		w.Header().Set("Access-Control-Allow-Origin", h.allowedCORSOrigin(r.Header.Get("Origin")))
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {

@@ -9,17 +9,25 @@ import (
 )
 
 type Config struct {
-	Port             string
-	CORSOrigin       string
-	OpenRouterAPIKey string
-	OpenRouterModel  string
-	TTSURL           string
-	TTSVoice         string
-	TTSLang          string
-	TTSSpeed         float64
-	VisionURL        string
-	STTURL           string
-	TypeSafeAPIKey   string
+	Port              string
+	CORSOrigin        string
+	OpenRouterAPIKey  string
+	OpenRouterModel   string
+	TTSURL            string
+	TTSVoice          string
+	TTSLang           string
+	TTSSpeed          float64
+	VisionURL         string
+	STTURL            string
+	TypeSafeAPIKey    string
+	AuthAllowedEmails []string
+	AuthSessionSecret string
+	SMTPHost          string
+	SMTPPort          int
+	SMTPTLS           string
+	SMTPFrom          string
+	SMTPUser          string
+	SMTPPassword      string
 }
 
 func Load(envPath string) (Config, error) {
@@ -46,18 +54,39 @@ func Load(envPath string) (Config, error) {
 	sttURL := firstNonEmpty(os.Getenv("STT_URL"), "http://127.0.0.1:8004")
 	typeSafeKey := strings.TrimSpace(os.Getenv("TYPESAFE_API_KEY"))
 
+	var allowedEmails []string
+	for _, entry := range strings.Split(os.Getenv("AUTH_ALLOWED_EMAILS"), ",") {
+		if clean := strings.TrimSpace(entry); clean != "" {
+			allowedEmails = append(allowedEmails, clean)
+		}
+	}
+	smtpPort := 465
+	if rawPort := strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_PORT"), os.Getenv("SMTP_PORT"))); rawPort != "" {
+		if parsed, err := strconv.Atoi(rawPort); err == nil && parsed > 0 {
+			smtpPort = parsed
+		}
+	}
+
 	return Config{
-		Port:             envOrDefault("PORT", "8787"),
-		CORSOrigin:       envOrDefault("CORS_ORIGIN", "http://localhost:5173"),
-		OpenRouterAPIKey: apiKey,
-		OpenRouterModel:  envOrDefault("OPENROUTER_MODEL", "openai/gpt-6-luna"),
-		TTSURL:           strings.TrimRight(ttsURL, "/"),
-		TTSVoice:         ttsVoice,
-		TTSLang:          ttsLang,
-		TTSSpeed:         speed,
-		VisionURL:        strings.TrimRight(visionURL, "/"),
-		STTURL:           strings.TrimRight(sttURL, "/"),
-		TypeSafeAPIKey:   typeSafeKey,
+		Port:              envOrDefault("PORT", "8787"),
+		CORSOrigin:        envOrDefault("CORS_ORIGIN", "http://localhost:5178"),
+		OpenRouterAPIKey:  apiKey,
+		OpenRouterModel:   envOrDefault("OPENROUTER_MODEL", "openai/gpt-6-luna"),
+		TTSURL:            strings.TrimRight(ttsURL, "/"),
+		TTSVoice:          ttsVoice,
+		TTSLang:           ttsLang,
+		TTSSpeed:          speed,
+		VisionURL:         strings.TrimRight(visionURL, "/"),
+		STTURL:            strings.TrimRight(sttURL, "/"),
+		TypeSafeAPIKey:    typeSafeKey,
+		AuthAllowedEmails: allowedEmails,
+		AuthSessionSecret: strings.TrimSpace(os.Getenv("AUTH_SESSION_SECRET")),
+		SMTPHost:          strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_HOST"), os.Getenv("SMTP_HOST"))),
+		SMTPPort:          smtpPort,
+		SMTPTLS:           strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_TLS"), os.Getenv("SMTP_TLS"), "tls")),
+		SMTPFrom:          strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_FROM"), os.Getenv("SMTP_FROM"))),
+		SMTPUser:          strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_USER"), os.Getenv("SMTP_USER"))),
+		SMTPPassword:      strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_PASSWORD"), os.Getenv("SMTP_PASSWORD"))),
 	}, nil
 }
 

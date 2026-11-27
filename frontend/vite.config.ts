@@ -8,7 +8,9 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), glsl()],
   server: {
     host: true,
-    allowedHosts: ['.trycloudflare.com'],
+    port: Number(process.env.VITE_PORT || 5178),
+    strictPort: true,
+    allowedHosts: ['.trycloudflare.com', 'aethelvance.com', '.aethelvance.com'],
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:8787',

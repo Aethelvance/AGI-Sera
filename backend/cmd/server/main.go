@@ -10,6 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	authapp "agi-sera/backend/internal/auth/application"
+	authsmtp "agi-sera/backend/internal/auth/infrastructure/smtp"
+	authtoken "agi-sera/backend/internal/auth/infrastructure/token"
 	"agi-sera/backend/internal/conversation/application"
 	"agi-sera/backend/internal/conversation/domain"
 	"agi-sera/backend/internal/conversation/infrastructure/config"
@@ -243,6 +246,24 @@ func main() {
 		cfg.OpenRouterModel,
 		cfg.TTSVoice,
 	)
+
+	if len(cfg.AuthAllowedEmails) > 0 {
+		signer, signErr := authtoken.NewHMACSigner(cfg.AuthSessionSecret, "data/auth_secret.key")
+		if signErr != nil {
+			log.Fatalf("[agi-sera-backend] auth signer error: %v", signErr)
+		}
+		mailer := authsmtp.NewMailer(authsmtp.Config{
+			Host:     cfg.SMTPHost,
+			Port:     cfg.SMTPPort,
+			TLSMode:  cfg.SMTPTLS,
+			From:     cfg.SMTPFrom,
+			User:     cfg.SMTPUser,
+			Password: cfg.SMTPPassword,
+		})
+		authService := authapp.NewAuthService(cfg.AuthAllowedEmails, mailer, signer)
+		handler.SetAuth(authService)
+		log.Printf("[auth] email OTP enabled (allowed=%d, smtp=%s:%d/%s)", authService.AllowedCount(), cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPTLS)
+	}
 
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
