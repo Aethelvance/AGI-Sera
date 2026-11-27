@@ -109,10 +109,10 @@ func (c *Client) JudgeTurn(
 			},
 			"is_directed_to_assistant": {
 				Type:         "noul",
-				Instructions: "Considering `transcript`, `assistant_is_speaking`, `assistant_current_utterance`, `last_assistant_message`, and `user_looking_at_camera` if present, judge whether the speaker is intentionally addressing the AI assistant Sera (including interrupting Sera with a command or new question) rather than echoing Sera's voice, giving passive backchannel ('aja', 'si'), or talking to someone else.",
+				Instructions: "Considering `transcript`, `assistant_is_speaking`, `assistant_current_utterance`, `last_assistant_message`, and `user_looking_at_camera` if present, judge whether the speaker is intentionally addressing the AI assistant Sera. Note: the user intentionally opened their microphone for a 1-on-1 voice session with Sera; when `assistant_is_speaking` is false, natural commands (playing games/music, camera control, questions), slight stutters or self-corrections (e.g. 'ponte, el, ponte tanques'), short replies, and remarks reacting to Sera ('ya me escucha') ARE directed to Sera unless unmistakably background TV/radio or addressing another named human. When `assistant_is_speaking` is true, be stricter and reject speaker echo or passive backchannel ('aja', 'si', 'mmm').",
 				Criteria: map[string]string{
-					"true":  "Directly addressed to Sera as a query, reply, follow-up, or intentional interruption/command.",
-					"false": "Echo/bleed of `assistant_current_utterance`, passive backchannel while Sera talks ('aja', 'claro', 'mmm'), background TV/chatter, or speaking to another human.",
+					"true":  "Query, reply, follow-up, informal command (even with slight stutters), remark about Sera while idle, or intentional interruption/command.",
+					"false": "Echo/bleed of `assistant_current_utterance`, passive backchannel while Sera talks ('aja', 'claro', 'mmm'), unrelated background TV/radio, or clearly talking to a different named human.",
 				},
 			},
 			"is_complete_turn": {

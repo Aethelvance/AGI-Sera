@@ -11,7 +11,7 @@ import (
 const (
 	GateVersion          = "turngate-v2-nouls"
 	MinCoherentRespond   = 0.55
-	MinDirectedRespond   = 0.50
+	MinDirectedRespond   = 0.36
 	MinCompleteRespond   = 0.48
 	MinCoherentInterrupt = 0.70
 	MinDirectedInterrupt = 0.62

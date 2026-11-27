@@ -29,12 +29,12 @@ func (v VisualAwareness) FormatPromptBlock() string {
 		return "[Lo que ves ahora mismo]\nCámara apagada o sin señal actual. Ahora mismo tienes los ojos cerrados y no ves al usuario; si te pregunta algo visual, dilo en personaje con naturalidad (por ejemplo ofreciendo abrir la cámara), nunca como un chatbot sin ojos.\n- Como aún no ves a la persona, usa trato neutro salvo que ya te haya dicho su nombre o género."
 	}
 	if !v.PersonPresent {
-		return "[Lo que ves ahora mismo]\nCámara activa, pero ahora mismo no distingues a nadie frente a ti.\n- Usa trato neutro salvo que ya sepas su nombre o género."
+		return "[Lo que ves ahora mismo]\nCámara ENCENDIDA y activa (tú misma la controlas para mostrar u ocultar la ventana en pantalla o apagarla cuando te lo pidan), pero ahora mismo no distingues a nadie frente a ti.\n- Usa trato neutro salvo que ya sepas su nombre o género."
 	}
 
 	var b strings.Builder
 	b.WriteString("[Lo que ves ahora mismo]\n")
-	b.WriteString("- Cámara: activa, hay una persona frente a ti.\n")
+	b.WriteString("- Cámara: ENCENDIDA y activa ahora mismo con una persona frente a ti (puedes mostrar u ocultar la ventana de vista previa o apagar la cámara cuando te lo pidan).\n")
 
 	if v.LookingAtCamera {
 		fmt.Fprintf(&b, "- Mirada: te está mirando de frente (confianza %d%%).\n", int(v.GazeConfidence*100+0.5))

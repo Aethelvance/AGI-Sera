@@ -190,14 +190,14 @@ func (r *Registry) Definitions() []convdomain.ToolDefinition {
 		},
 		{
 			Name:        ToolControlCamera,
-			Description: "Muestra u oculta la ventana de vista previa de la cámara para que el usuario pueda verse en pantalla, o enciende/apaga la cámara real.",
+			Description: "Controla realmente la cámara del navegador: abre la vista previa en pantalla con video en vivo y lo que detectas, oculta solo la ventana, enciende la cámara en silencio o la apaga por completo.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"action": map[string]any{
 						"type":        "string",
 						"enum":        []string{"show_preview", "hide_preview", "enable", "disable"},
-						"description": "'show_preview' abre el recuadro de cámara para que el usuario se vea, 'hide_preview' oculta el recuadro (sigues viéndolo en segundo plano), 'enable' enciende la cámara sin mostrar recuadro, 'disable' apaga la cámara.",
+						"description": "'show_preview' (úsala por defecto cuando pidan activar, encender, abrir o mostrar la cámara) enciende la cámara y muestra el recuadro en vivo con detecciones; 'hide_preview' cierra/oculta el recuadro manteniendo tu vista activa en segundo plano; 'enable' enciende la cámara en silencio solo si piden expresamente no ver el recuadro; 'disable' apaga la cámara por completo y cierra el recuadro.",
 					},
 				},
 				"required": []string{"action"},

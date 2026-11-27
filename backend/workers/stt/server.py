@@ -70,10 +70,10 @@ MODELS_DIR = Path(__file__).resolve().parents[2] / "models" / "stt"
 SAMPLE_RATE = 16000
 VAD_WINDOW_SAMPLES = 512   # 32 ms at 16 kHz (exact Silero VAD v6 frame size)
 PRE_ROLL_FRAMES = 24       # 768 ms continuous ring buffer -> never clips initial words ("cómo", "qué")
-ONSET_PROB = 0.36          # Sensitive enough for soft initial consonants
-OFFSET_PROB = 0.28         # Hysteresis release threshold
+ONSET_PROB = 0.32          # Sensitive enough for soft initial consonants and natural voice volume
+OFFSET_PROB = 0.24         # Hysteresis release threshold
 ONSET_FRAMES = 2           # 64 ms continuous speech onset
-MIN_ACTIVE_FRAMES = 7      # >= 224 ms total human speech frames rejects sharp knocks/claps
+MIN_ACTIVE_FRAMES = 5      # >= 160 ms total human speech frames catches short words ("sí", "dale", "para") while rejecting sharp clicks/knocks
 END_SILENCE_FRAMES = 24    # 768 ms natural end-of-utterance pause
 PARTIAL_INTERVAL_S = 0.38
 MIN_PARTIAL_SAMPLES = int(SAMPLE_RATE * 0.42)

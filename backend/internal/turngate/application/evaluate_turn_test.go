@@ -103,4 +103,20 @@ func TestEvaluateTurnRoutesNoulsCleanlyForBargeInAndIncompleteThought(t *testing
 	if resWake.Action != domain.ActionRespond {
 		t.Fatalf("expected explicit Sera wake-word to respond, got %s (%s)", resWake.Action, resWake.Reason)
 	}
+
+	ucIdleCasual := NewEvaluateTurnUseCase(&stubJudge{
+		judgment: domain.TurnJudgment{
+			IsCoherentSpeech:      0.85,
+			IsDirectedToAssistant: 0.42,
+			IsCompleteTurn:        0.92,
+			Source:                "jev",
+		},
+	})
+	resIdleCasual := ucIdleCasual.Execute(context.Background(), domain.TurnContext{
+		Transcript:          "A ver ponte tanques",
+		AssistantIsSpeaking: false,
+	})
+	if resIdleCasual.Action != domain.ActionRespond {
+		t.Fatalf("expected coherent idle command with moderate directedness to respond, got %s (%s)", resIdleCasual.Action, resIdleCasual.Reason)
+	}
 }
