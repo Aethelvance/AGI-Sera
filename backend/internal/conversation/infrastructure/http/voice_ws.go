@@ -83,7 +83,13 @@ func (h *Handler) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	browserConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
+		OriginPatterns: []string{
+			"aethelvance.com",
+			"*.aethelvance.com",
+			"*.trycloudflare.com",
+			"localhost:*",
+			"127.0.0.1:*",
+		},
 	})
 	if err != nil {
 		return

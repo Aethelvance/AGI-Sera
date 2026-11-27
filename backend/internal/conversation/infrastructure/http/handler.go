@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -31,11 +33,14 @@ type Handler struct {
 	ttsURL        string
 	sttURL        string
 	jevConfigured bool
-	corsOrigin    string
-	modelName     string
-	voiceName     string
+	corsOrigin      string
+	modelName       string
+	voiceName       string
+	frontendDistDir string
 
-	healthClient     *http.Client
+	requestCodeLimiter *ipRateLimiter
+	verifyCodeLimiter  *ipRateLimiter
+	healthClient       *http.Client
 	visionAnalyzeSem chan struct{}
 	visionCacheMu    sync.RWMutex
 	lastVisionState  *perceptiondomain.VisualPerceptionState
@@ -89,12 +94,18 @@ func NewHandler(
 		ttsURL:           strings.TrimRight(ttsURL, "/"),
 		sttURL:           strings.TrimRight(sttURL, "/"),
 		jevConfigured:    jevConfigured,
-		corsOrigin:       corsOrigin,
-		modelName:        modelName,
-		voiceName:        voiceName,
-		healthClient:     &http.Client{Timeout: 2 * time.Second},
-		visionAnalyzeSem: make(chan struct{}, 1),
+		corsOrigin:         corsOrigin,
+		modelName:          modelName,
+		voiceName:          voiceName,
+		requestCodeLimiter: newIPRateLimiter(6, 10*time.Minute),
+		verifyCodeLimiter:  newIPRateLimiter(15, 10*time.Minute),
+		healthClient:       &http.Client{Timeout: 2 * time.Second},
+		visionAnalyzeSem:   make(chan struct{}, 1),
 	}
+}
+
+func (h *Handler) SetFrontendDistDir(dir string) {
+	h.frontendDistDir = strings.TrimSpace(dir)
 }
 
 func (h *Handler) Routes() http.Handler {
@@ -123,7 +134,12 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/music/tracks/{id}", h.handleMusicDelete)
 	mux.HandleFunc("GET /api/v1/voice/ws", h.handleVoiceWS)
 	mux.HandleFunc("POST /api/v1/voice/imitate", h.handleVoiceImitate)
-	return h.withCORS(h.withAuth(mux))
+	if h.frontendDistDir != "" {
+		if info, err := os.Stat(filepath.Join(h.frontendDistDir, "index.html")); err == nil && !info.IsDir() {
+			mux.Handle("/", staticFrontendHandler(h.frontendDistDir))
+		}
+	}
+	return h.withSecurityHeaders(h.withCORS(h.withAuth(mux)))
 }
 
 func (h *Handler) allowedCORSOrigin(origin string) string {
@@ -158,6 +174,16 @@ func (h *Handler) withCORS(next http.Handler) http.Handler {
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// Hide internal model, voice, and worker topology from unauthenticated external scanners
+	if h.auth != nil && h.auth.Enabled() && !isDirectLoopbackRequest(r) {
+		cookie, err := r.Cookie(sessionCookieName)
+		if err != nil || !h.hasValidSession(cookie.Value) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+			return
+		}
+	}
+
 	healthCtx, healthCancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer healthCancel()
 

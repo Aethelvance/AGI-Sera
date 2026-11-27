@@ -276,8 +276,12 @@ func main() {
 		log.Printf("[auth] email OTP enabled (allowed=%d, smtp=%s:%d/%s)", authService.AllowedCount(), cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPTLS)
 	}
 
+	if cfg.FrontendDistDir != "" {
+		handler.SetFrontendDistDir(cfg.FrontendDistDir)
+	}
+
 	server := &http.Server{
-		Addr:              ":" + cfg.Port,
+		Addr:              cfg.BindHost + ":" + cfg.Port,
 		Handler:           handler.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
@@ -285,8 +289,10 @@ func main() {
 
 	go func() {
 		log.Printf(
-			"[agi-sera-backend] listening on :%s (model=%s, voice=%s, tts=%s, vision=%s, stt=%s, jev=%v)",
+			"[agi-sera-backend] listening on %s:%s (frontend=%s, model=%s, voice=%s, tts=%s, vision=%s, stt=%s, jev=%v)",
+			cfg.BindHost,
 			cfg.Port,
+			cfg.FrontendDistDir,
 			cfg.OpenRouterModel,
 			cfg.TTSVoice,
 			cfg.TTSURL,

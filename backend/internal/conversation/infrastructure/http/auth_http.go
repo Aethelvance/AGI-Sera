@@ -18,6 +18,14 @@ func (h *Handler) SetAuth(auth *authapp.AuthService) {
 	h.auth = auth
 }
 
+func (h *Handler) hasValidSession(token string) bool {
+	if h.auth == nil || !h.auth.Enabled() || strings.TrimSpace(token) == "" {
+		return false
+	}
+	_, ok := h.auth.ValidateSession(token)
+	return ok
+}
+
 func isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
@@ -103,6 +111,10 @@ func (h *Handler) handleAuthRequestCode(w http.ResponseWriter, r *http.Request) 
 		writeAuthJSONError(w, http.StatusServiceUnavailable, "el inicio de sesión por correo no está activado")
 		return
 	}
+	if !h.requestCodeLimiter.Allow(extractClientIP(r)) {
+		writeAuthJSONError(w, http.StatusTooManyRequests, "demasiados intentos desde tu conexión, espera unos minutos")
+		return
+	}
 
 	var body struct {
 		Email string `json:"email"`
@@ -145,6 +157,10 @@ func (h *Handler) handleAuthRequestCode(w http.ResponseWriter, r *http.Request) 
 func (h *Handler) handleAuthVerifyCode(w http.ResponseWriter, r *http.Request) {
 	if h.auth == nil || !h.auth.Enabled() {
 		writeAuthJSONError(w, http.StatusServiceUnavailable, "el inicio de sesión por correo no está activado")
+		return
+	}
+	if !h.verifyCodeLimiter.Allow(extractClientIP(r)) {
+		writeAuthJSONError(w, http.StatusTooManyRequests, "demasiados intentos desde tu conexión, espera unos minutos")
 		return
 	}
 

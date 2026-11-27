@@ -9,7 +9,9 @@ import (
 )
 
 type Config struct {
+	BindHost          string
 	Port              string
+	FrontendDistDir   string
 	CORSOrigin        string
 	OpenRouterAPIKey  string
 	OpenRouterModel   string
@@ -85,7 +87,9 @@ func Load(envPath string) (Config, error) {
 	}
 
 	return Config{
+		BindHost:          envOrDefault("BIND_HOST", "127.0.0.1"),
 		Port:              envOrDefault("PORT", "8787"),
+		FrontendDistDir:   envOrDefault("FRONTEND_DIST_DIR", "../frontend/dist"),
 		CORSOrigin:        envOrDefault("CORS_ORIGIN", "http://localhost:5178"),
 		OpenRouterAPIKey:  apiKey,
 		OpenRouterModel:   envOrDefault("OPENROUTER_MODEL", "openai/gpt-6-luna"),
