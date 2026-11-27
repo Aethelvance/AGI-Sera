@@ -132,16 +132,18 @@ export function SeraLoginScreen() {
     }
   }
 
-  const handleVerifyCode = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    if (submitting) return
-    const digits = code.replace(/\D/g, '')
+  const submittingRef = useRef(false)
+
+  const submitDigits = async (rawDigits: string) => {
+    if (submittingRef.current) return
+    const digits = rawDigits.replace(/\D/g, '').slice(0, 6)
     if (digits.length !== 6) {
       setErrorMessage(t.invalidCode)
       otpInputRef.current?.focus()
       return
     }
 
+    submittingRef.current = true
     setSubmitting(true)
     setErrorMessage(null)
     setStatusMessage(null)
@@ -151,7 +153,22 @@ export function SeraLoginScreen() {
       setErrorMessage(err instanceof Error ? err.message : t.invalidCode)
       otpInputRef.current?.focus()
     } finally {
+      submittingRef.current = false
       setSubmitting(false)
+    }
+  }
+
+  const handleVerifyCode = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    await submitDigits(code)
+  }
+
+  const handleOtpInput = (rawValue: string, autoSubmitOnComplete = false) => {
+    const digitsOnly = rawValue.replace(/\D/g, '').slice(0, 6)
+    setCode(digitsOnly)
+    if (errorMessage) setErrorMessage(null)
+    if (autoSubmitOnComplete && digitsOnly.length === 6) {
+      void submitDigits(digitsOnly)
     }
   }
 
@@ -331,16 +348,20 @@ export function SeraLoginScreen() {
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 pattern="\d{6}"
-                maxLength={6}
                 spellCheck={false}
                 autoCapitalize="none"
                 enterKeyHint="done"
                 required
                 value={code}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData.getData('text')
+                  if (!pasted) return
+                  e.preventDefault()
+                  handleOtpInput(pasted, true)
+                }}
                 onChange={(e) => {
-                  const digitsOnly = e.target.value.replace(/\D/g, '').slice(0, 6)
-                  setCode(digitsOnly)
-                  if (errorMessage) setErrorMessage(null)
+                  const nextDigits = e.target.value.replace(/\D/g, '').slice(0, 6)
+                  handleOtpInput(nextDigits, nextDigits.length === 6 && nextDigits !== code)
                 }}
                 placeholder={t.codePlaceholder}
                 aria-invalid={Boolean(errorMessage)}

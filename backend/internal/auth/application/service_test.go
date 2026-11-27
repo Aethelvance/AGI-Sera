@@ -62,10 +62,11 @@ func TestAuthServiceOTPFlowAndSecurityInvariants(t *testing.T) {
 		t.Fatalf("expected ErrInvalidOrExpired on wrong code, got %v", err)
 	}
 
-	// 5. Correct code succeeds, issues valid signed token, and consumes challenge (single-use)
-	tok, sess, err := svc.VerifyCode("luis@example.com", mailer.sentCode)
+	// 5. Correct code succeeds even when pasted with spaces/dashes, issues valid signed token, and consumes challenge (single-use)
+	spaced := mailer.sentCode[:3] + " " + mailer.sentCode[3:]
+	tok, sess, err := svc.VerifyCode("luis@example.com", " "+spaced+" ")
 	if err != nil {
-		t.Fatalf("expected valid OTP verification, got %v", err)
+		t.Fatalf("expected valid OTP verification with spaces, got %v", err)
 	}
 	if sess.Email != "luis@example.com" || tok == "" {
 		t.Fatalf("unexpected session: %+v tok=%q", sess, tok)

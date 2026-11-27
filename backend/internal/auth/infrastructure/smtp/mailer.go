@@ -188,7 +188,6 @@ func buildPlainOTPBody(code string, ttlMinutes int) string {
 }
 
 func buildSeraHTMLOTPBody(code string, ttlMinutes int) string {
-	spaced := strings.Join(strings.Split(code, ""), " ")
 	return fmt.Sprintf(`<!doctype html>
 <html lang="es">
 <head>
@@ -238,14 +237,14 @@ func buildSeraHTMLOTPBody(code string, ttlMinutes int) string {
               </p>
             </td>
           </tr>
-          <!-- 6-digit OTP box -->
+          <!-- 6-digit OTP box (pure digits with CSS letter-spacing for clean 1-click copy) -->
           <tr>
             <td align="center" style="padding:0 32px 26px 32px;">
               <div style="background-color:#08090e;border:1px solid rgba(255,255,255,0.12);border-radius:14px;padding:22px 16px;">
-                <span style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:34px;font-weight:700;letter-spacing:0.28em;color:#ffffff;display:inline-block;padding-left:0.28em;">%s</span>
+                <span style="font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:36px;font-weight:700;letter-spacing:0.32em;color:#ffffff;display:inline-block;padding-left:0.32em;user-select:all;-webkit-user-select:all;-moz-user-select:all;">%s</span>
               </div>
-              <p style="margin:12px 0 0 0;font-size:12px;color:#7a8293;">
-                Código directo para copiar: <strong style="color:#d4d8e2;font-family:ui-monospace,monospace;">%s</strong>
+              <p style="margin:10px 0 0 0;font-size:11.5px;color:#7a8293;">
+                Haz doble clic o mantén presionado el código para copiarlo sin espacios.
               </p>
             </td>
           </tr>
@@ -269,5 +268,5 @@ func buildSeraHTMLOTPBody(code string, ttlMinutes int) string {
     </tr>
   </table>
 </body>
-</html>`, spaced, code, ttlMinutes)
+</html>`, code, ttlMinutes)
 }

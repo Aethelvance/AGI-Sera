@@ -142,7 +142,16 @@ func (s *AuthService) VerifyCode(rawEmail, rawCode string) (string, domain.Sessi
 		return "", domain.Session{}, domain.ErrUnauthorizedEmail
 	}
 
-	cleanCode := strings.TrimSpace(rawCode)
+	// Strip whitespace and dashes so pasted codes like "123 456" or "123-456" verify seamlessly.
+	var cleanBuf strings.Builder
+	cleanBuf.Grow(domain.OTPLength)
+	for _, r := range rawCode {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '-' || r == '\u00a0' {
+			continue
+		}
+		cleanBuf.WriteRune(r)
+	}
+	cleanCode := cleanBuf.String()
 	if len(cleanCode) != domain.OTPLength {
 		return "", domain.Session{}, domain.ErrInvalidOrExpired
 	}
