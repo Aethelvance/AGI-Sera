@@ -31,4 +31,20 @@ describe('ParticleHologramEngine voice_countdown mode', () => {
     engine.dismiss()
     expect(engine.getMode()).toBe('none')
   })
+
+  it('bounds labelGlyphCache via LRU eviction to at most 16 unique labels', () => {
+    const engine = new ParticleHologramEngine()
+    const count = DEFAULT_SWARM_CONFIG.particleCount
+    const pos = new Float32Array(count * 3)
+    const col = new Float32Array(count * 3)
+    const meta = new Float32Array(count * 2)
+
+    for (let i = 0; i < 30; i++) {
+      engine.showVoiceCountdown(6.5, 0.9, `Persona_${i}`, 0.3)
+      engine.step(0.016, false, 0, pos, col, meta)
+    }
+
+    expect(engine.getLabelCacheSize()).toBeLessThanOrEqual(16)
+    expect(engine.getLabelCacheSize()).toBeGreaterThan(0)
+  })
 })

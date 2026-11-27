@@ -45,12 +45,6 @@ function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v
 }
 
-function normalize3(x: number, y: number, z: number): [number, number, number] {
-  const len = Math.hypot(x, y, z)
-  if (len < 1e-6) return [0, 0, 1]
-  return [x / len, y / len, z / len]
-}
-
 /**
  * Separable 2-pass box blur over a square Float32Array depth map so luminance-based
  * 3D relief reads as a smooth sculptural bas-relief instead of noisy per-pixel spikes.
@@ -583,25 +577,53 @@ export class ParticleAlbumArtEngine {
       return
     }
     const follow = 1 - Math.exp(-1.55 * dt)
-    const [fx, fy, fz] = normalize3(
-      this.dispFx + (cam.fx - this.dispFx) * follow,
-      this.dispFy + (cam.fy - this.dispFy) * follow,
-      this.dispFz + (cam.fz - this.dispFz) * follow,
-    )
+
+    // Scalar-only orthonormal basis update (zero tuple allocations at 60 FPS)
+    let fx = this.dispFx + (cam.fx - this.dispFx) * follow
+    let fy = this.dispFy + (cam.fy - this.dispFy) * follow
+    let fz = this.dispFz + (cam.fz - this.dispFz) * follow
+    const fLen = Math.hypot(fx, fy, fz)
+    if (fLen < 1e-6) {
+      fx = 0
+      fy = 0
+      fz = 1
+    } else {
+      fx /= fLen
+      fy /= fLen
+      fz /= fLen
+    }
+
     const rawUx = this.dispUx + (cam.ux - this.dispUx) * follow
     const rawUy = this.dispUy + (cam.uy - this.dispUy) * follow
     const rawUz = this.dispUz + (cam.uz - this.dispUz) * follow
 
-    const [rx, ry, rz] = normalize3(
-      rawUy * fz - rawUz * fy,
-      rawUz * fx - rawUx * fz,
-      rawUx * fy - rawUy * fx,
-    )
-    const [ux, uy, uz] = normalize3(
-      fy * rz - fz * ry,
-      fz * rx - fx * rz,
-      fx * ry - fy * rx,
-    )
+    let rx = rawUy * fz - rawUz * fy
+    let ry = rawUz * fx - rawUx * fz
+    let rz = rawUx * fy - rawUy * fx
+    const rLen = Math.hypot(rx, ry, rz)
+    if (rLen < 1e-6) {
+      rx = 1
+      ry = 0
+      rz = 0
+    } else {
+      rx /= rLen
+      ry /= rLen
+      rz /= rLen
+    }
+
+    let ux = fy * rz - fz * ry
+    let uy = fz * rx - fx * rz
+    let uz = fx * ry - fy * rx
+    const uLen = Math.hypot(ux, uy, uz)
+    if (uLen < 1e-6) {
+      ux = 0
+      uy = 1
+      uz = 0
+    } else {
+      ux /= uLen
+      uy /= uLen
+      uz /= uLen
+    }
 
     this.dispRx = rx
     this.dispRy = ry
@@ -615,11 +637,22 @@ export class ParticleAlbumArtEngine {
   }
 
   private spawnBeatWave(strength: number): void {
-    // Reuse inactive slot or replace the furthest/weakest wave so rapid "pum-pum" double kicks
-    // launch multiple concentric waves chasing each other across the 3D relief!
-    let slot = this.waves.find((w) => !w.active)
-    if (!slot) {
-      slot = this.waves.reduce((best, cur) => (cur.radius > best.radius ? cur : best), this.waves[0])
+    // Reuse inactive slot or replace the furthest wave (loop avoids closure allocations)
+    let slot = this.waves[0]
+    let foundInactive = false
+    for (let i = 0; i < MAX_ACTIVE_WAVES; i++) {
+      const w = this.waves[i]
+      if (!w.active) {
+        slot = w
+        foundInactive = true
+        break
+      }
+      if (w.radius > slot.radius) {
+        slot = w
+      }
+    }
+    if (!foundInactive && slot.radius < 0) {
+      slot = this.waves[0]
     }
     slot.radius = 0.02
     slot.strength = Math.min(1.15, strength)

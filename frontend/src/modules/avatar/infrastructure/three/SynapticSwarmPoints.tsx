@@ -57,6 +57,17 @@ export function SynapticSwarmPoints() {
     right: new THREE.Vector3(),
     up: new THREE.Vector3(),
     forward: new THREE.Vector3(),
+    camBasis: {
+      rx: 1,
+      ry: 0,
+      rz: 0,
+      ux: 0,
+      uy: 1,
+      uz: 0,
+      fx: 0,
+      fy: 0,
+      fz: 1,
+    },
   })
 
   const dynamicsRef = useRef({
@@ -397,17 +408,16 @@ export function SynapticSwarmPoints() {
         sc.right.set(1, 0, 0).applyQuaternion(sc.relCamQ).normalize()
         sc.up.set(0, 1, 0).applyQuaternion(sc.relCamQ).normalize()
         sc.forward.set(0, 0, 1).applyQuaternion(sc.relCamQ).normalize()
-        const camBasis = {
-          rx: sc.right.x,
-          ry: sc.right.y,
-          rz: sc.right.z,
-          ux: sc.up.x,
-          uy: sc.up.y,
-          uz: sc.up.z,
-          fx: sc.forward.x,
-          fy: sc.forward.y,
-          fz: sc.forward.z,
-        }
+        const camBasis = sc.camBasis
+        camBasis.rx = sc.right.x
+        camBasis.ry = sc.right.y
+        camBasis.rz = sc.right.z
+        camBasis.ux = sc.up.x
+        camBasis.uy = sc.up.y
+        camBasis.uz = sc.up.z
+        camBasis.fx = sc.forward.x
+        camBasis.fy = sc.forward.y
+        camBasis.fz = sc.forward.z
 
         // Direct incoming morph into Hologram from Karaoke, Album Art, or Game (Leaderboard)!
         if (hologramActive && prevStage !== 'hologram') {

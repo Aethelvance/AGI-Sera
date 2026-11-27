@@ -214,6 +214,10 @@ export class ParticleKaraokeEngine {
   private readonly nextNormX = new Float32Array(NEXT_BUDGET)
   private readonly nextContour = new Uint8Array(NEXT_BUDGET)
 
+  // Reusable per-frame scratch buffers for syllable sweep (zero GC allocations at 60 FPS)
+  private sylProgressBuf = new Float32Array(128)
+  private sylActiveFlagBuf = new Uint8Array(128)
+
   private ctx: CanvasRenderingContext2D | null = null
   private visualBlend = 0
   private elapsed = 0
@@ -340,6 +344,17 @@ export class ParticleKaraokeEngine {
     return this.preview
   }
 
+  private updatePreviewIfChanged(activeLine: string, nextLine: string, hasActiveLyric: boolean): void {
+    if (
+      this.preview.activeLine === activeLine &&
+      this.preview.nextLine === nextLine &&
+      this.preview.hasActiveLyric === hasActiveLyric
+    ) {
+      return
+    }
+    this.preview = { activeLine, nextLine, hasActiveLyric }
+  }
+
   /**
    * Keeps lyric preview metadata synced in the background while a temporary 3D hologram
    * (Volume, Skip ▶▶/◀◀, Download) owns the particles above Karaoke.
@@ -349,11 +364,11 @@ export class ParticleKaraokeEngine {
     const nowMs = songTimeMs + (this.lyrics.offset_ms ?? 0)
     const lineIdx = this.findLineIndex(nowMs)
     const upcomingIdx = this.findUpcomingLineIndex(nowMs, lineIdx)
-    this.preview = {
-      activeLine: lineIdx >= 0 ? this.lyrics.lines[lineIdx].text : '',
-      nextLine: upcomingIdx >= 0 ? this.lyrics.lines[upcomingIdx].text : '',
-      hasActiveLyric: lineIdx >= 0,
-    }
+    this.updatePreviewIfChanged(
+      lineIdx >= 0 ? this.lyrics.lines[lineIdx].text : '',
+      upcomingIdx >= 0 ? this.lyrics.lines[upcomingIdx].text : '',
+      lineIdx >= 0,
+    )
   }
 
   /**
@@ -901,11 +916,11 @@ export class ParticleKaraokeEngine {
 
     const nextText =
       upcomingIdx >= 0 && this.lyrics ? this.lyrics.lines[upcomingIdx].text : ''
-    this.preview = {
-      activeLine: this.activeLineObj?.text ?? '',
-      nextLine: nextText,
-      hasActiveLyric: this.activeLineObj !== null && this.activeGlyphCount > 0,
-    }
+    this.updatePreviewIfChanged(
+      this.activeLineObj?.text ?? '',
+      nextText,
+      this.activeLineObj !== null && this.activeGlyphCount > 0,
+    )
 
     const hasAnyGlyph =
       this.activeGlyphCount > 0 || this.ascendGlyphCount > 0 || this.nextGlyphCount > 0
@@ -925,10 +940,15 @@ export class ParticleKaraokeEngine {
         ? clamp01((nowMs - line.start_ms) / (line.end_ms - line.start_ms))
         : 0
 
-    // Continuous 0..1 syllable progress for smooth pixel-level light-wave sweeping across every word
+    // Continuous 0..1 syllable progress reusing pre-allocated scratch buffers (zero 60 FPS allocations)
     const sylCount = line?.syllables?.length ?? 0
-    const sylProgress = new Float32Array(Math.max(1, sylCount))
-    const sylActiveFlag = new Uint8Array(Math.max(1, sylCount))
+    if (sylCount > this.sylProgressBuf.length) {
+      const nextCap = Math.max(sylCount, this.sylProgressBuf.length * 2)
+      this.sylProgressBuf = new Float32Array(nextCap)
+      this.sylActiveFlagBuf = new Uint8Array(nextCap)
+    }
+    const sylProgress = this.sylProgressBuf
+    const sylActiveFlag = this.sylActiveFlagBuf
     if (hasSyllables && line?.syllables) {
       for (let s = 0; s < sylCount; s++) {
         const syl = line.syllables[s]

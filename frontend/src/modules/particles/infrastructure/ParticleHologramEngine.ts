@@ -5,6 +5,7 @@ const PARTICLE_COUNT = DEFAULT_SWARM_CONFIG.particleCount
 const GLYPH_BUDGET = 9200
 const CANVAS_W = 1024
 const CANVAS_H = 512
+const MAX_LABEL_GLYPH_CACHE = 16
 
 // Fixed particle slot layout for ZERO-SHUFFLE real-time Volume Meter (60 FPS smooth while moving hand!)
 const BAR_FRAME_COUNT = 720
@@ -305,12 +306,17 @@ export class ParticleHologramEngine {
 
   private getLabelGlyph(text: string): Float32Array {
     const cached = this.labelGlyphCache.get(text)
-    if (cached) return cached
+    if (cached) {
+      // Refresh LRU recency
+      this.labelGlyphCache.delete(text)
+      this.labelGlyphCache.set(text, cached)
+      return cached
+    }
 
     const out = new Float32Array(LABEL_SIZE * 3)
     const ctx = this.ensureCanvas()
     if (!ctx) {
-      this.labelGlyphCache.set(text, out)
+      this.setBoundedLabelGlyph(text, out)
       return out
     }
 
@@ -346,8 +352,24 @@ export class ParticleHologramEngine {
       }
     }
 
-    this.labelGlyphCache.set(text, out)
+    this.setBoundedLabelGlyph(text, out)
     return out
+  }
+
+  private setBoundedLabelGlyph(text: string, glyph: Float32Array): void {
+    if (this.labelGlyphCache.has(text)) {
+      this.labelGlyphCache.delete(text)
+    } else if (this.labelGlyphCache.size >= MAX_LABEL_GLYPH_CACHE) {
+      const oldestKey = this.labelGlyphCache.keys().next().value
+      if (oldestKey !== undefined) {
+        this.labelGlyphCache.delete(oldestKey)
+      }
+    }
+    this.labelGlyphCache.set(text, glyph)
+  }
+
+  getLabelCacheSize(): number {
+    return this.labelGlyphCache.size
   }
 
   isActive(): boolean {

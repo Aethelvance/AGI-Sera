@@ -147,6 +147,8 @@ function pickRandomTrack(tracks: MusicTrack[], excludeId?: string, preferKaraoke
   return tracks[0]
 }
 
+let lastAcousticKey = ''
+
 function syncDuckingFromStores(): void {
   const avatar = useAvatarStore.getState()
   const voice = useVoiceStore.getState()
@@ -155,11 +157,17 @@ function syncDuckingFromStores(): void {
   const userSpeaking = voice.isHearingSpeech
   const micOpen = voice.micStatus === 'active'
   const boothActive = music.djBoothPhase !== 'idle'
+  const ducked = seraSpeaking || userSpeaking || boothActive
+
+  const key = `${music.mode}|${music.volume.toFixed(4)}|${music.partyVolume.toFixed(4)}|${ducked ? 1 : 0}|${micOpen ? 1 : 0}|${music.headphonesMode ? 1 : 0}`
+  if (key === lastAcousticKey) return
+  lastAcousticKey = key
+
   engine.setAcousticState({
     mode: music.mode,
     userVolume: music.volume,
     partyVolume: music.partyVolume,
-    ducked: seraSpeaking || userSpeaking || boothActive,
+    ducked,
     micOpen,
     headphonesMode: music.headphonesMode,
   })
@@ -858,6 +866,7 @@ export const useMusicStore = create<MusicStoreState>((set, get) => ({
   deleteTrack: async (trackId) => {
     const target = get().tracks.find((t) => t.id === trackId)
     if (target?.source === 'spotify_local') return
+    cancelLyricsWatcher(trackId)
     try {
       await api.deleteTrack(trackId)
       const wasCurrent = get().currentTrack?.id === trackId
@@ -1253,6 +1262,17 @@ function maybeTriggerDjSkipRescue(state: MusicStoreState, skippedTitle?: string)
 }
 
 const activeLyricsWatchers = new Set<string>()
+const lyricsWatcherTimers = new Map<string, number>()
+let jobPollSeq = 0
+
+function cancelLyricsWatcher(trackId: string): void {
+  activeLyricsWatchers.delete(trackId)
+  const timer = lyricsWatcherTimers.get(trackId)
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    lyricsWatcherTimers.delete(trackId)
+  }
+}
 
 function watchLyricsSyncForTrack(
   track: MusicTrack,
@@ -1265,69 +1285,89 @@ function watchLyricsSyncForTrack(
 
   set({ lyricsSyncNotice: `Sincronizando letra de «${track.title}»…` })
   let attempts = 0
+  let consecutiveErrors = 0
   let lastLoadedLines = 0
   const maxAttempts = 95
 
-  const check = async () => {
-    attempts++
-    const status = await api.fetchLyricsStatus(track.id)
-    if (!status || status.status === 'unavailable' || attempts >= maxAttempts) {
-      activeLyricsWatchers.delete(track.id)
-      set({ lyricsSyncNotice: null })
-      return
-    }
-
-    // Progressive 30s-window hot-load while Whisper aligns the rest of the song!
-    if (status.status === 'aligning' && (status.linesCount ?? 0) > lastLoadedLines) {
-      const partial = await api.fetchLyrics(track.id)
-      if (partial && partial.lines.length > lastLoadedLines) {
-        lastLoadedLines = partial.lines.length
-        if (get().currentTrack?.id === track.id) {
-          karaokeEngine.updateLyricsIncremental(partial)
-          set({
-            hasLoadedLyrics: true,
-            karaokeNextLine: partial.lines[0]?.text ?? '',
-          })
-        }
-      }
-    }
-
-    if (status.status === 'ready') {
-      activeLyricsWatchers.delete(track.id)
-      await get().refreshLibrary()
-      // Hot-load final complete lyrics into 3D Particle Karaoke without flickering!
-      if (get().currentTrack?.id === track.id) {
-        const lrc = await api.fetchLyrics(track.id)
-        if (lrc && lrc.lines.length > 0 && get().currentTrack?.id === track.id) {
-          karaokeEngine.updateLyricsIncremental(lrc)
-          set({
-            hasLoadedLyrics: true,
-            karaokeNextLine: lrc.lines[0]?.text ?? '',
-          })
-        }
-      }
-
-      if (lyricsNoticeTimer !== null) window.clearTimeout(lyricsNoticeTimer)
-      set({ lyricsSyncNotice: `Letra lista · Karaoke 3D (${track.title})` })
-      lyricsNoticeTimer = window.setTimeout(() => {
-        set({ lyricsSyncNotice: null })
-      }, 3600)
-
-      // In Ambiente mode (not Modo Fiesta), let Sera enthusiastically announce the new karaoke lyrics!
-      if (get().mode !== 'music_mode') {
-        void useAvatarStore.getState().triggerProactive('lyrics_ready', track.title)
-      }
-      return
-    }
-
-    window.setTimeout(() => {
+  const scheduleCheck = (delayMs: number) => {
+    if (!activeLyricsWatchers.has(track.id)) return
+    const timer = window.setTimeout(() => {
+      lyricsWatcherTimers.delete(track.id)
       void check()
-    }, 1100)
+    }, delayMs)
+    lyricsWatcherTimers.set(track.id, timer)
   }
 
-  window.setTimeout(() => {
-    void check()
-  }, 900)
+  const check = async () => {
+    if (!activeLyricsWatchers.has(track.id)) return
+    attempts++
+    try {
+      const status = await api.fetchLyricsStatus(track.id)
+      consecutiveErrors = 0
+      if (!activeLyricsWatchers.has(track.id)) return
+      if (!status || status.status === 'unavailable' || attempts >= maxAttempts) {
+        cancelLyricsWatcher(track.id)
+        set({ lyricsSyncNotice: null })
+        return
+      }
+
+      // Progressive 30s-window hot-load while Whisper aligns the rest of the song!
+      if (status.status === 'aligning' && (status.linesCount ?? 0) > lastLoadedLines) {
+        const partial = await api.fetchLyrics(track.id)
+        if (!activeLyricsWatchers.has(track.id)) return
+        if (partial && partial.lines.length > lastLoadedLines) {
+          lastLoadedLines = partial.lines.length
+          if (get().currentTrack?.id === track.id) {
+            karaokeEngine.updateLyricsIncremental(partial)
+            set({
+              hasLoadedLyrics: true,
+              karaokeNextLine: partial.lines[0]?.text ?? '',
+            })
+          }
+        }
+      }
+
+      if (status.status === 'ready') {
+        cancelLyricsWatcher(track.id)
+        await get().refreshLibrary()
+        // Hot-load final complete lyrics into 3D Particle Karaoke without flickering!
+        if (get().currentTrack?.id === track.id) {
+          const lrc = await api.fetchLyrics(track.id)
+          if (lrc && lrc.lines.length > 0 && get().currentTrack?.id === track.id) {
+            karaokeEngine.updateLyricsIncremental(lrc)
+            set({
+              hasLoadedLyrics: true,
+              karaokeNextLine: lrc.lines[0]?.text ?? '',
+            })
+          }
+        }
+
+        if (lyricsNoticeTimer !== null) window.clearTimeout(lyricsNoticeTimer)
+        set({ lyricsSyncNotice: `Letra lista · Karaoke 3D (${track.title})` })
+        lyricsNoticeTimer = window.setTimeout(() => {
+          set({ lyricsSyncNotice: null })
+        }, 3600)
+
+        // In Ambiente mode (not Modo Fiesta), let Sera enthusiastically announce the new karaoke lyrics!
+        if (get().mode !== 'music_mode') {
+          void useAvatarStore.getState().triggerProactive('lyrics_ready', track.title)
+        }
+        return
+      }
+
+      scheduleCheck(1100)
+    } catch {
+      consecutiveErrors++
+      if (consecutiveErrors >= 5 || attempts >= maxAttempts) {
+        cancelLyricsWatcher(track.id)
+        set({ lyricsSyncNotice: null })
+        return
+      }
+      scheduleCheck(1800)
+    }
+  }
+
+  scheduleCheck(900)
 }
 
 function trackDownloadJob(
@@ -1336,12 +1376,17 @@ function trackDownloadJob(
   get: () => MusicStoreState,
 ): void {
   stopJobPolling()
+  const seq = ++jobPollSeq
+  let consecutiveErrors = 0
   set({ activeJob: initialJob, errorMessage: null })
   particleHologram.showDownloadProgress(initialJob.percent, initialJob.title || initialJob.query)
 
   const poll = async () => {
+    if (seq !== jobPollSeq) return
     try {
       const latest = await api.fetchJob(initialJob.id)
+      if (seq !== jobPollSeq) return
+      consecutiveErrors = 0
       set({ activeJob: latest })
       if (latest.status !== 'error') {
         particleHologram.showDownloadProgress(latest.percent, latest.title || latest.query)
@@ -1385,10 +1430,22 @@ function trackDownloadJob(
       jobPollTimer = window.setTimeout(() => {
         void poll()
       }, 450)
-    } catch {
+    } catch (err) {
+      if (seq !== jobPollSeq) return
+      consecutiveErrors++
+      const isNotFound = err instanceof Error && err.message.includes('404')
+      if (isNotFound || consecutiveErrors >= 8) {
+        stopJobPolling()
+        particleHologram.dismiss()
+        set({
+          activeJob: null,
+          errorMessage: 'Se perdió el seguimiento de la descarga.',
+        })
+        return
+      }
       jobPollTimer = window.setTimeout(() => {
         void poll()
-      }, 900)
+      }, Math.min(3000, 900 * consecutiveErrors))
     }
   }
 

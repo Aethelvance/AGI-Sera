@@ -342,73 +342,18 @@ class STTEngine:
                 for w in w_words
                 if len(_norm_lyric_token(w["text"])) >= 2
             ]
-            hits = _match_bigram_offsets(w_norm, lrc_words)
+            hits = await asyncio.to_thread(_match_bigram_offsets, w_norm, lrc_words)
             if hits:
                 window_offsets.append(hits)
                 all_offsets.extend(hits)
 
-        if len(all_offsets) < 4:
-            return {
-                "status": "needs_full_align",
-                "reason": f"insufficient_anchor_matches ({len(all_offsets)})",
-                "duration_ms": duration_ms,
-                "language": detected_lang,
-            }
-
-        # Consensus clustering in 650ms buckets to find dominant global offset
-        best_center = 0
-        best_cluster: list[int] = []
-        for candidate in all_offsets:
-            cluster = [o for o in all_offsets if abs(o - candidate) <= 850]
-            if len(cluster) > len(best_cluster):
-                best_cluster = cluster
-                best_center = int(round(statistics.median(cluster)))
-
-        inlier_ratio = len(best_cluster) / float(len(all_offsets))
-        spread_ms = int(statistics.median([abs(o - best_center) for o in best_cluster])) if best_cluster else 9999
-
-        # Check agreement across distinct time windows (guards against mid-song remix cuts or extra bridges!)
-        window_medians: list[int] = []
-        for w_hits in window_offsets:
-            w_inliers = [o for o in w_hits if abs(o - best_center) <= 1800]
-            if len(w_inliers) >= 2:
-                window_medians.append(int(round(statistics.median(w_inliers))))
-            elif len(w_hits) >= 4:
-                # Another window had strong vocal matches but at a totally different offset -> drift/remix!
-                alt_med = int(round(statistics.median(w_hits)))
-                if abs(alt_med - best_center) > 2200:
-                    return {
-                        "status": "needs_full_align",
-                        "reason": f"window_drift ({best_center}ms vs {alt_med}ms)",
-                        "duration_ms": duration_ms,
-                        "language": detected_lang,
-                    }
-
-        if len(window_medians) >= 2 and (max(window_medians) - min(window_medians)) > 1650:
-            return {
-                "status": "needs_full_align",
-                "reason": f"offset_drift_across_song ({min(window_medians)}..{max(window_medians)}ms)",
-                "duration_ms": duration_ms,
-                "language": detected_lang,
-            }
-
-        if len(best_cluster) >= 4 and inlier_ratio >= 0.38 and spread_ms <= 600:
-            return {
-                "status": "calibrated",
-                "offset_ms": best_center,
-                "matched": len(best_cluster),
-                "total_hits": len(all_offsets),
-                "spread_ms": spread_ms,
-                "duration_ms": duration_ms,
-                "language": detected_lang,
-            }
-
-        return {
-            "status": "needs_full_align",
-            "reason": f"low_consensus (matched={len(best_cluster)}/{len(all_offsets)}, spread={spread_ms}ms)",
-            "duration_ms": duration_ms,
-            "language": detected_lang,
-        }
+        return await asyncio.to_thread(
+            _evaluate_calibration_consensus,
+            all_offsets,
+            window_offsets,
+            duration_ms,
+            detected_lang,
+        )
 
     async def align_song(self, audio_path: str, plain_lyrics: str = "", language: str | None = None) -> dict:
         final_doc: dict | None = None
@@ -448,7 +393,8 @@ class STTEngine:
 
             is_last = win_idx + 1 >= total_windows
             progress = 100 if is_last else min(95, int(((win_idx + 1) / float(total_windows)) * 100))
-            lines = _build_karaoke_lines(all_words, plain_lyrics, partial=not is_last)
+            words_snapshot = list(all_words)
+            lines = await asyncio.to_thread(_build_karaoke_lines, words_snapshot, plain_lyrics, not is_last)
             if is_last and not (plain_lyrics or "").strip() and not _is_plausible_vocal_transcript(lines, duration_ms):
                 lines = []
             if lines or is_last:
@@ -463,6 +409,75 @@ class STTEngine:
                         "lines": lines,
                     },
                 }
+
+
+def _evaluate_calibration_consensus(
+    all_offsets: list[int],
+    window_offsets: list[list[int]],
+    duration_ms: int,
+    detected_lang: str,
+) -> dict:
+    if len(all_offsets) < 4:
+        return {
+            "status": "needs_full_align",
+            "reason": f"insufficient_anchor_matches ({len(all_offsets)})",
+            "duration_ms": duration_ms,
+            "language": detected_lang,
+        }
+
+    # Consensus clustering in 850ms buckets to find dominant global offset
+    best_center = 0
+    best_cluster: list[int] = []
+    for candidate in all_offsets:
+        cluster = [o for o in all_offsets if abs(o - candidate) <= 850]
+        if len(cluster) > len(best_cluster):
+            best_cluster = cluster
+            best_center = int(round(statistics.median(cluster)))
+
+    inlier_ratio = len(best_cluster) / float(len(all_offsets))
+    spread_ms = int(statistics.median([abs(o - best_center) for o in best_cluster])) if best_cluster else 9999
+
+    # Check agreement across distinct time windows (guards against mid-song remix cuts or extra bridges!)
+    window_medians: list[int] = []
+    for w_hits in window_offsets:
+        w_inliers = [o for o in w_hits if abs(o - best_center) <= 1800]
+        if len(w_inliers) >= 2:
+            window_medians.append(int(round(statistics.median(w_inliers))))
+        elif len(w_hits) >= 4:
+            alt_med = int(round(statistics.median(w_hits)))
+            if abs(alt_med - best_center) > 2200:
+                return {
+                    "status": "needs_full_align",
+                    "reason": f"window_drift ({best_center}ms vs {alt_med}ms)",
+                    "duration_ms": duration_ms,
+                    "language": detected_lang,
+                }
+
+    if len(window_medians) >= 2 and (max(window_medians) - min(window_medians)) > 1650:
+        return {
+            "status": "needs_full_align",
+            "reason": f"offset_drift_across_song ({min(window_medians)}..{max(window_medians)}ms)",
+            "duration_ms": duration_ms,
+            "language": detected_lang,
+        }
+
+    if len(best_cluster) >= 4 and inlier_ratio >= 0.38 and spread_ms <= 600:
+        return {
+            "status": "calibrated",
+            "offset_ms": best_center,
+            "matched": len(best_cluster),
+            "total_hits": len(all_offsets),
+            "spread_ms": spread_ms,
+            "duration_ms": duration_ms,
+            "language": detected_lang,
+        }
+
+    return {
+        "status": "needs_full_align",
+        "reason": f"low_consensus (matched={len(best_cluster)}/{len(all_offsets)}, spread={spread_ms}ms)",
+        "duration_ms": duration_ms,
+        "language": detected_lang,
+    }
 
 
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
@@ -1048,7 +1063,9 @@ async def ws_transcribe(ws: WebSocket):
                         final_text = combine_text(final_raw)
                         pending_prefix = ""
                         pending_deadline = 0.0
-                        prosody = _extract_vocal_prosody(buf, final_text, speech_ms, prosody_rms_history)
+                        prosody = await asyncio.to_thread(
+                            _extract_vocal_prosody, buf, final_text, speech_ms, prosody_rms_history
+                        )
 
                         await ws.send_json(
                             {

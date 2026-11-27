@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ComponentRef } from 'react'
 import { CameraControls } from '@react-three/drei'
 import { Canvas, useFrame } from '@react-three/fiber'
@@ -113,14 +113,40 @@ export function AvatarCanvas({ onReady }: AvatarCanvasProps) {
   const karaokeActive = !gameActive && musicMode === 'music_mode' && hasLoadedLyrics
   const effectiveBloom = musicMode === 'music_mode' ? Math.min(1.15, bloomIntensity + 0.2) : bloomIntensity
   const controlsRef = useRef<CameraControlsHandle | null>(null)
+  const canvasCleanupRef = useRef<(() => void) | null>(null)
+  const [contextLost, setContextLost] = useState(false)
+
+  useEffect(() => {
+    return () => {
+      canvasCleanupRef.current?.()
+      canvasCleanupRef.current = null
+    }
+  }, [])
 
   return (
-    <div className="h-dvh w-screen touch-none select-none overflow-hidden bg-black">
+    <div className="relative h-dvh w-screen touch-none select-none overflow-hidden bg-black">
       <Canvas
         dpr={[1, 2]}
         camera={{ position: CAMERA_LIMITS.initialPosition, fov: 46, near: 0.1, far: 100 }}
         gl={{ antialias: true, powerPreference: 'high-performance' }}
-        onCreated={() => onReady?.()}
+        onCreated={({ gl }) => {
+          canvasCleanupRef.current?.()
+          const el = gl.domElement
+          const onLost = (event: Event) => {
+            event.preventDefault()
+            setContextLost(true)
+          }
+          const onRestored = () => {
+            setContextLost(false)
+          }
+          el.addEventListener('webglcontextlost', onLost, false)
+          el.addEventListener('webglcontextrestored', onRestored, false)
+          canvasCleanupRef.current = () => {
+            el.removeEventListener('webglcontextlost', onLost, false)
+            el.removeEventListener('webglcontextrestored', onRestored, false)
+          }
+          onReady?.()
+        }}
       >
         <color attach="background" args={['#000000']} />
         <SynapticSwarmPoints />
@@ -153,6 +179,14 @@ export function AvatarCanvas({ onReady }: AvatarCanvasProps) {
           />
         </EffectComposer>
       </Canvas>
+      {contextLost && (
+        <div
+          role="status"
+          className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-black/80 text-xs tracking-widest text-white/70 uppercase"
+        >
+          Restaurando contexto gráfico WebGL…
+        </div>
+      )}
     </div>
   )
 }

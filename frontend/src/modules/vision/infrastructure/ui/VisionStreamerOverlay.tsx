@@ -3,6 +3,8 @@ import { BrowserHandGestureTracker } from '../mediapipe/BrowserHandGestureTracke
 import { useVisionStore } from '../state/useVisionStore'
 
 const ANALYSIS_INTERVAL_MS = 165
+const HIDDEN_ANALYSIS_INTERVAL_MS = 1000 // 1 FPS when tab is hidden: keeps presence alive while saving ~85% CPU/GPU
+const FRAME_REQUEST_TIMEOUT_MS = 4000
 
 function formatGazeLabel(lookingAtCamera: boolean, direction: string, personPresent: boolean): string {
   if (!personPresent) return 'Sin persona'
@@ -129,13 +131,23 @@ export function VisionStreamerOverlay() {
     }
   }, [])
 
-  // Backpressure-safe frame sampling loop (~6 FPS JPEG -> Go -> Python AI worker)
+  // Backpressure-safe frame sampling loop (~6 FPS visible, 1 FPS hidden, strict 4s per-frame timeout)
   useEffect(() => {
     if (!mediaStream || cameraStatus !== 'active') return
 
     let cancelled = false
     let timerId: number | null = null
     let inFlightAbort: AbortController | null = null
+    let frameTimeoutId: number | null = null
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return
+      if (timerId !== null) window.clearTimeout(timerId)
+      timerId = window.setTimeout(() => {
+        timerId = null
+        void captureAndSend()
+      }, delayMs)
+    }
 
     const captureAndSend = async () => {
       if (cancelled) return
@@ -163,28 +175,47 @@ export function VisionStreamerOverlay() {
           })
 
           if (blob && !cancelled) {
-            inFlightAbort = new AbortController()
-            await submitFrame(blob, inFlightAbort.signal)
+            const controller = new AbortController()
+            inFlightAbort = controller
+            frameTimeoutId = window.setTimeout(() => {
+              controller.abort()
+            }, FRAME_REQUEST_TIMEOUT_MS)
+            try {
+              await submitFrame(blob, controller.signal)
+            } finally {
+              if (frameTimeoutId !== null) {
+                window.clearTimeout(frameTimeoutId)
+                frameTimeoutId = null
+              }
+              if (inFlightAbort === controller) {
+                inFlightAbort = null
+              }
+            }
           }
         }
       }
 
       if (!cancelled) {
         const elapsed = performance.now() - started
-        const waitMs = Math.max(25, ANALYSIS_INTERVAL_MS - elapsed)
-        timerId = window.setTimeout(() => {
-          void captureAndSend()
-        }, waitMs)
+        const baseInterval = document.hidden ? HIDDEN_ANALYSIS_INTERVAL_MS : ANALYSIS_INTERVAL_MS
+        const waitMs = Math.max(25, baseInterval - elapsed)
+        scheduleNext(waitMs)
       }
     }
 
-    timerId = window.setTimeout(() => {
-      void captureAndSend()
-    }, 120)
+    const onVisibilityChange = () => {
+      if (!document.hidden && !cancelled && !inFlightAbort) {
+        scheduleNext(30)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    scheduleNext(120)
 
     return () => {
       cancelled = true
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       if (timerId !== null) window.clearTimeout(timerId)
+      if (frameTimeoutId !== null) window.clearTimeout(frameTimeoutId)
       inFlightAbort?.abort()
     }
   }, [mediaStream, cameraStatus, submitFrame])

@@ -5,6 +5,8 @@ interface Deck {
   audio: HTMLAudioElement
   source: MediaElementAudioSourceNode
   gain: GainNode
+  fadeTimer: number | null
+  ownerSeq: number
 }
 
 export interface MusicEngineCallbacks {
@@ -42,6 +44,8 @@ export class WebAudioMusicEngine {
   private headphonesMode = false
   private isPlaying = false
   private currentTrack: MusicTrack | null = null
+  private playSeq = 0
+  private stopTimer: number | null = null
 
   bindCallbacks(callbacks: MusicEngineCallbacks): void {
     this.callbacks = callbacks
@@ -100,7 +104,7 @@ export class WebAudioMusicEngine {
       gain.gain.value = 0
       source.connect(gain)
       gain.connect(voicePocketEq)
-      return { audio, source, gain }
+      return { audio, source, gain, fadeTimer: null, ownerSeq: 0 }
     }
 
     this.ctx = ctx
@@ -200,7 +204,24 @@ export class WebAudioMusicEngine {
     )
   }
 
+  private clearDeckFadeTimer(deck: Deck): void {
+    if (deck.fadeTimer !== null) {
+      window.clearTimeout(deck.fadeTimer)
+      deck.fadeTimer = null
+    }
+  }
+
+  private clearStopTimer(): void {
+    if (this.stopTimer !== null) {
+      window.clearTimeout(this.stopTimer)
+      this.stopTimer = null
+    }
+  }
+
   async playTrack(track: MusicTrack, url: string, crossfade = true): Promise<boolean> {
+    const seq = ++this.playSeq
+    this.clearStopTimer()
+
     if (!this.ensureGraph() || !this.ctx || !this.decks) return false
     if (this.ctx.state === 'suspended') {
       try {
@@ -209,14 +230,18 @@ export class WebAudioMusicEngine {
         return false
       }
     }
+    if (seq !== this.playSeq || !this.ctx || !this.decks) return false
 
     const prevDeck = this.decks[this.activeDeckIdx]
     const nextIdx: 0 | 1 = this.activeDeckIdx === 0 ? 1 : 0
     const nextDeck = this.decks[nextIdx]
 
+    this.clearDeckFadeTimer(nextDeck)
+    nextDeck.ownerSeq = seq
     const now = this.ctx.currentTime
     const fadeSec = crossfade && this.isPlaying ? CROSSFADE_SEC : 1.1
 
+    nextDeck.audio.pause()
     nextDeck.audio.src = url
     nextDeck.audio.currentTime = 0
     nextDeck.gain.gain.cancelScheduledValues(now)
@@ -228,14 +253,33 @@ export class WebAudioMusicEngine {
       return false
     }
 
-    // Smooth crossfade out old deck & fade in new deck
-    nextDeck.gain.gain.linearRampToValueAtTime(1.0, now + fadeSec)
+    // Guard against rapid skips: if superseded while awaiting play(), pause this deck ONLY if
+    // no newer playTrack() has already claimed it (`nextDeck.ownerSeq === seq`).
+    if (seq !== this.playSeq || !this.ctx || !this.decks) {
+      if (nextDeck.ownerSeq === seq) {
+        nextDeck.audio.pause()
+        if (this.ctx) {
+          const t = this.ctx.currentTime
+          nextDeck.gain.gain.cancelScheduledValues(t)
+          nextDeck.gain.gain.setValueAtTime(0.0001, t)
+        }
+      }
+      return false
+    }
+
+    const fadeStart = this.ctx.currentTime
+    nextDeck.gain.gain.cancelScheduledValues(fadeStart)
+    nextDeck.gain.gain.setValueAtTime(0.0001, fadeStart)
+    nextDeck.gain.gain.linearRampToValueAtTime(1.0, fadeStart + fadeSec)
+
+    this.clearDeckFadeTimer(prevDeck)
     if (!prevDeck.audio.paused) {
-      prevDeck.gain.gain.cancelScheduledValues(now)
-      prevDeck.gain.gain.setValueAtTime(prevDeck.gain.gain.value, now)
-      prevDeck.gain.gain.linearRampToValueAtTime(0.0001, now + fadeSec)
+      prevDeck.gain.gain.cancelScheduledValues(fadeStart)
+      prevDeck.gain.gain.setValueAtTime(prevDeck.gain.gain.value, fadeStart)
+      prevDeck.gain.gain.linearRampToValueAtTime(0.0001, fadeStart + fadeSec)
       const oldAudio = prevDeck.audio
-      window.setTimeout(() => {
+      prevDeck.fadeTimer = window.setTimeout(() => {
+        prevDeck.fadeTimer = null
         if (this.decks && this.decks[this.activeDeckIdx].audio !== oldAudio) {
           oldAudio.pause()
         }
@@ -252,6 +296,9 @@ export class WebAudioMusicEngine {
   }
 
   async resume(): Promise<boolean> {
+    const seq = ++this.playSeq
+    this.clearStopTimer()
+
     if (!this.ensureGraph() || !this.ctx || !this.decks) return false
     if (this.ctx.state === 'suspended') {
       try {
@@ -260,8 +307,11 @@ export class WebAudioMusicEngine {
         return false
       }
     }
+    if (seq !== this.playSeq || !this.ctx || !this.decks) return false
+
     const deck = this.decks[this.activeDeckIdx]
     if (!deck.audio.src) return false
+    this.clearDeckFadeTimer(deck)
 
     const now = this.ctx.currentTime
     deck.gain.gain.cancelScheduledValues(now)
@@ -271,7 +321,12 @@ export class WebAudioMusicEngine {
     } catch {
       return false
     }
-    deck.gain.gain.linearRampToValueAtTime(1.0, now + 0.65)
+    if (seq !== this.playSeq || !this.ctx || !this.decks) {
+      deck.audio.pause()
+      return false
+    }
+    const t = this.ctx.currentTime
+    deck.gain.gain.linearRampToValueAtTime(1.0, t + 0.65)
     this.isPlaying = true
     this.applyAcousticMix(true)
     this.updateMediaSessionMetadata(this.currentTrack, 'playing')
@@ -280,8 +335,15 @@ export class WebAudioMusicEngine {
   }
 
   pause(fadeMs = 320): void {
+    ++this.playSeq
+    this.clearStopTimer()
     if (!this.ctx || !this.decks) return
     const deck = this.decks[this.activeDeckIdx]
+    const otherDeck = this.decks[this.activeDeckIdx === 0 ? 1 : 0]
+    this.clearDeckFadeTimer(deck)
+    this.clearDeckFadeTimer(otherDeck)
+    otherDeck.audio.pause()
+
     const now = this.ctx.currentTime
     const fadeSec = Math.max(0.05, fadeMs / 1000)
     deck.gain.gain.cancelScheduledValues(now)
@@ -292,7 +354,8 @@ export class WebAudioMusicEngine {
     this.isPlaying = false
     this.updateMediaSessionMetadata(this.currentTrack, 'paused')
     this.callbacks?.onPlayStateChange(false)
-    window.setTimeout(() => {
+    deck.fadeTimer = window.setTimeout(() => {
+      deck.fadeTimer = null
       if (!this.isPlaying) {
         targetAudio.pause()
       }
@@ -304,7 +367,8 @@ export class WebAudioMusicEngine {
     if (this.decks) {
       const a0 = this.decks[0].audio
       const a1 = this.decks[1].audio
-      window.setTimeout(() => {
+      this.stopTimer = window.setTimeout(() => {
+        this.stopTimer = null
         if (!this.isPlaying) {
           a0.currentTime = 0
           a1.currentTime = 0
@@ -402,11 +466,15 @@ export class WebAudioMusicEngine {
   }
 
   dispose(): void {
+    ++this.playSeq
+    this.clearStopTimer()
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId)
       this.rafId = null
     }
     if (this.decks) {
+      this.clearDeckFadeTimer(this.decks[0])
+      this.clearDeckFadeTimer(this.decks[1])
       this.decks[0].audio.pause()
       this.decks[1].audio.pause()
       this.decks = null

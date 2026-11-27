@@ -27,13 +27,28 @@ interface ImitationCaptureBuffer {
 }
 
 let imitationCapture: ImitationCaptureBuffer | null = null
+let countdownAudioCtx: AudioContext | null = null
+
+function getCountdownAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null
+  if (countdownAudioCtx && countdownAudioCtx.state !== 'closed') {
+    if (countdownAudioCtx.state === 'suspended') {
+      void countdownAudioCtx.resume().catch(() => {})
+    }
+    return countdownAudioCtx
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+  if (!AudioCtx) return null
+  countdownAudioCtx = new AudioCtx()
+  return countdownAudioCtx
+}
 
 function playCountdownTone(startFreq: number, endFreq: number, durationSec: number, gainPeak: number): void {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-    const ctx = new AudioCtx()
+    const ctx = getCountdownAudioContext()
+    if (!ctx) return
     const now = ctx.currentTime
     const osc = ctx.createOscillator()
     const gain = ctx.createGain()
@@ -47,11 +62,12 @@ function playCountdownTone(startFreq: number, endFreq: number, durationSec: numb
     gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec)
     osc.connect(gain)
     gain.connect(ctx.destination)
+    osc.onended = () => {
+      osc.disconnect()
+      gain.disconnect()
+    }
     osc.start(now)
     osc.stop(now + durationSec + 0.03)
-    window.setTimeout(() => {
-      void ctx.close()
-    }, Math.ceil((durationSec + 0.1) * 1000))
   } catch {
     // Audio feedback cue is best-effort only
   }
