@@ -7,6 +7,10 @@ import ctypes
 from difflib import SequenceMatcher
 import json
 import os
+
+# Configure PyTorch CUDA allocator before importing CUDA/VAD libs to prevent multi-hour VRAM fragmentation.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 from pathlib import Path
 import re
 import statistics

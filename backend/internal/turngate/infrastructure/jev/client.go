@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strings"
@@ -13,6 +14,14 @@ import (
 
 	"agi-sera/backend/internal/turngate/domain"
 )
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 8192))
+	_ = body.Close()
+}
 
 const (
 	defaultEndpoint = "https://api.typesafe.ai/v1/systemone"
@@ -144,7 +153,7 @@ func (c *Client) JudgeTurn(
 			LatencyMs: latencyMs,
 		}, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		return domain.TurnJudgment{

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -20,10 +21,19 @@ type cachedCover struct {
 	contentType string
 }
 
+type coverFlight struct {
+	done   chan struct{}
+	result cachedCover
+	ok     bool
+}
+
 var (
 	coverCacheMu    sync.RWMutex
 	coverCacheMap   = make(map[string]cachedCover)
 	coverCacheOrder []string
+
+	coverFlightMu sync.Mutex
+	coverFlights  = make(map[string]*coverFlight)
 )
 
 func (h *Handler) handleMusicCover(w http.ResponseWriter, r *http.Request) {
@@ -54,9 +64,49 @@ func (h *Handler) handleMusicCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	imgBytes, contentType := extractEmbeddedCover(r.Context(), audioPath)
-	writeCoverCache(trackID, cachedCover{data: imgBytes, contentType: contentType})
+	// Singleflight deduplication per trackID: concurrent requests share one extraction
+	// and never negatively cache a cancelled request.
+	coverFlightMu.Lock()
+	if fl, inFlight := coverFlights[trackID]; inFlight {
+		coverFlightMu.Unlock()
+		select {
+		case <-fl.done:
+			if len(fl.result.data) == 0 {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", fl.result.contentType)
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			_, _ = w.Write(fl.result.data)
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
+	fl := &coverFlight{done: make(chan struct{})}
+	coverFlights[trackID] = fl
+	coverFlightMu.Unlock()
 
+	// Detach extraction timeout from a single caller's cancellation so one aborted browser
+	// request cannot poison other waiters or negatively cache a valid cover.
+	extractCtx, extractCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	imgBytes, contentType, completed := extractEmbeddedCover(extractCtx, audioPath)
+	extractCancel()
+
+	fl.result = cachedCover{data: imgBytes, contentType: contentType}
+	fl.ok = completed
+	if completed {
+		writeCoverCache(trackID, fl.result)
+	}
+
+	coverFlightMu.Lock()
+	delete(coverFlights, trackID)
+	coverFlightMu.Unlock()
+	close(fl.done)
+
+	if r.Context().Err() != nil {
+		return
+	}
 	if len(imgBytes) == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -89,9 +139,11 @@ func writeCoverCache(trackID string, entry cachedCover) {
 
 // extractEmbeddedCover extracts embedded JPEG/PNG artwork directly from M4A/MP4 `covr` atoms
 // in < 1 ms (zero subprocesses), falling back to ffmpeg for other containers (MP3/FLAC/OGG).
-func extractEmbeddedCover(ctx context.Context, audioPath string) ([]byte, string) {
+// Returns (bytes, contentType, completed) where completed=false indicates timeout/cancellation
+// so callers never negatively cache transient failures.
+func extractEmbeddedCover(ctx context.Context, audioPath string) ([]byte, string, bool) {
 	if data, ct, ok := extractMP4CovrAtom(audioPath); ok {
-		return data, ct
+		return data, ct, true
 	}
 	return extractCoverViaFFmpeg(ctx, audioPath)
 }
@@ -191,7 +243,7 @@ func walkMP4Boxes(r io.ReadSeeker, start, end int64, depth int) ([]byte, string,
 	return nil, "", false
 }
 
-func extractCoverViaFFmpeg(ctx context.Context, audioPath string) ([]byte, string) {
+func extractCoverViaFFmpeg(ctx context.Context, audioPath string) ([]byte, string, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
@@ -207,14 +259,27 @@ func extractCoverViaFFmpeg(ctx context.Context, audioPath string) ([]byte, strin
 		"-f", "image2pipe",
 		"pipe:1",
 	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
+
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return nil, ""
+		// Do not negatively cache if ffmpeg timed out or was cancelled.
+		if reqCtx.Err() != nil {
+			return nil, "", false
+		}
+		return nil, "", true
 	}
 	data := out.Bytes()
 	if ct, ok := detectImageContentType(data); ok {
-		return data, ct
+		return data, ct, true
 	}
-	return nil, ""
+	return nil, "", true
 }

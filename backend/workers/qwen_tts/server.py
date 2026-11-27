@@ -5,6 +5,10 @@ import base64
 import io
 import json
 import os
+
+# Must be set before importing torch so PyTorch's caching allocator uses expandable segments over multi-hour runs.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import re
 import struct
 import threading
@@ -242,6 +246,14 @@ def register_voice(req: RegisterVoiceRequest) -> dict[str, object]:
                 chunk_size=STREAM_CHUNK_SIZE,
             ):
                 break
+        except torch.cuda.OutOfMemoryError as exc:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise HTTPException(status_code=503, detail=f"GPU out of memory registering voice: {exc}") from exc
         except Exception:
             try:
                 out_path.unlink(missing_ok=True)
@@ -270,6 +282,9 @@ def register_voice(req: RegisterVoiceRequest) -> dict[str, object]:
                 Path(evict_wav).unlink(missing_ok=True)
             except OSError:
                 pass
+        # Release cached VRAM only on voice eviction (never on the hot synthesis path where CUDA Graphs live).
+        if evicted_wavs and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     print(
         f"[qwen-tts-worker] Registered ephemeral voice id={safe_id} dur={duration_s:.2f}s warm={warm_ms:.0f}ms active_session={active_session_count}",
@@ -297,12 +312,17 @@ def synthesize(req: SynthesizeRequest) -> Response:
     t0 = time.perf_counter()
     with synth_lock:
         resolved_id, ref_wav, ref_text = _resolve_voice(req.voice)
-        wavs, sample_rate = model.generate_voice_clone(
-            text=text,
-            language=language,
-            ref_audio=ref_wav,
-            ref_text=ref_text,
-        )
+        try:
+            wavs, sample_rate = model.generate_voice_clone(
+                text=text,
+                language=language,
+                ref_audio=ref_wav,
+                ref_text=ref_text,
+            )
+        except torch.cuda.OutOfMemoryError as exc:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise HTTPException(status_code=503, detail=f"GPU out of memory during synthesis: {exc}") from exc
 
     audio = wavs[0]
     wav_bytes = encode_wav_pcm16(audio, sample_rate)
@@ -390,6 +410,10 @@ async def synthesize_stream(req: SynthesizeRequest, request: Request) -> Streami
                     last_wav, last_ms = pending
                     frame = struct.pack(">IBf", len(last_wav), 1, last_ms) + last_wav
                     push_safe(frame)
+        except torch.cuda.OutOfMemoryError as exc:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            push_safe(exc)
         except Exception as exc:
             push_safe(exc)
         finally:

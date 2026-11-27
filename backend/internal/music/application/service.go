@@ -42,6 +42,8 @@ type ManageMusicUseCase struct {
 
 	mu            sync.RWMutex
 	vibeSaveMu    sync.Mutex
+	lyricsSyncSem chan struct{}
+	downloadSem   chan struct{}
 	jobs          map[string]*domain.DownloadJob
 	lyricsJobs    map[string]*domain.LyricsSyncState
 	lyricsCancels map[string]context.CancelFunc
@@ -59,6 +61,8 @@ func NewManageMusicUseCase(
 		downloader:    downloader,
 		external:      external,
 		lyricsSync:    lyricsSync,
+		lyricsSyncSem: make(chan struct{}, 1),
+		downloadSem:   make(chan struct{}, 2),
 		jobs:          make(map[string]*domain.DownloadJob),
 		lyricsJobs:    make(map[string]*domain.LyricsSyncState),
 		lyricsCancels: make(map[string]context.CancelFunc),
@@ -544,6 +548,16 @@ func (uc *ManageMusicUseCase) StartLyricsSync(track domain.Track, audioPath stri
 			uc.mu.Unlock()
 		}()
 
+		// Serialize background lyrics sync (max 1 concurrent) so GPU/STT alignment never starves live voice.
+		if uc.lyricsSyncSem != nil {
+			select {
+			case uc.lyricsSyncSem <- struct{}{}:
+				defer func() { <-uc.lyricsSyncSem }()
+			case <-ctx.Done():
+				return
+			}
+		}
+
 		onPartial := func(partial *domain.SyncedLyrics, source string) {
 			if ctx.Err() != nil || partial == nil || len(partial.Lines) == 0 {
 				return
@@ -1028,6 +1042,21 @@ func (uc *ManageMusicUseCase) updateJob(jobID string, mutate func(j *domain.Down
 func (uc *ManageMusicUseCase) runDownloadJob(jobID, query string, markAsBase bool, artistLabel string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+
+	// Cap concurrent yt-dlp/ffmpeg pipelines to 2 to avoid CPU/disk/process spikes.
+	if uc.downloadSem != nil {
+		select {
+		case uc.downloadSem <- struct{}{}:
+			defer func() { <-uc.downloadSem }()
+		case <-ctx.Done():
+			uc.updateJob(jobID, func(j *domain.DownloadJob) {
+				j.Status = domain.StatusError
+				j.Error = "tiempo de espera agotado en cola de descargas"
+				j.Message = "La cola de descargas estaba llena. Intenta de nuevo."
+			})
+			return
+		}
+	}
 
 	searchQuery := query
 	if artistLabel != "" {

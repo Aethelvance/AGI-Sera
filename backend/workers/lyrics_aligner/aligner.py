@@ -18,6 +18,10 @@ import gc
 import json
 import math
 import os
+
+# Configure PyTorch CUDA allocator before any lazy torch import to avoid VRAM fragmentation during separation/alignment.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 from pathlib import Path
 import re
 import subprocess
@@ -33,6 +37,8 @@ SAMPLE_RATE = 16000
 DEFAULT_SEPARATION_MODEL = os.environ.get("SERA_VOCAL_MODEL", "htdemucs.yaml")
 FALLBACK_SEPARATION_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 DEFAULT_WHISPER_MODEL = os.environ.get("SERA_ALIGNER_WHISPER_MODEL", "large-v3-turbo")
+DEFAULT_WHISPER_COMPUTE = os.environ.get("SERA_ALIGNER_WHISPER_COMPUTE", "int8")
+STT_MODELS_CACHE_DIR = Path(__file__).resolve().parents[2] / "models" / "stt"
 DEFAULT_MODEL_CACHE_DIR = Path(
     os.environ.get(
         "SERA_ALIGNER_MODEL_DIR",
@@ -801,10 +807,21 @@ def transcribe_isolated_vocals_whisper(
 
     model = None
     try:
+        STT_MODELS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            model = WhisperModel(DEFAULT_WHISPER_MODEL, device="cuda", compute_type="float16")
+            model = WhisperModel(
+                DEFAULT_WHISPER_MODEL,
+                device="cuda",
+                compute_type=DEFAULT_WHISPER_COMPUTE,
+                download_root=str(STT_MODELS_CACHE_DIR),
+            )
         except Exception:
-            model = WhisperModel(DEFAULT_WHISPER_MODEL, device="cpu", compute_type="int8")
+            model = WhisperModel(
+                DEFAULT_WHISPER_MODEL,
+                device="cpu",
+                compute_type="int8",
+                download_root=str(STT_MODELS_CACHE_DIR),
+            )
 
         window_samples = SAMPLE_RATE * 30
         all_words: list[dict[str, Any]] = []

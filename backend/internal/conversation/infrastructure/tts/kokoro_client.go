@@ -68,6 +68,7 @@ func (c *KokoroClient) Synthesize(
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
 		return domain.SynthesizeResult{}, fmt.Errorf("tts worker status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
@@ -125,6 +126,7 @@ func (c *KokoroClient) SynthesizeStream(
 
 	// Fallback to non-streaming endpoint if worker does not implement /synthesize/stream (e.g. Kokoro)
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
 		res, synthErr := c.Synthesize(ctx, text, opts)
 		if synthErr != nil {
 			return synthErr
@@ -139,6 +141,7 @@ func (c *KokoroClient) SynthesizeStream(
 
 	if resp.StatusCode != http.StatusOK {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
 		return fmt.Errorf("tts stream status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
@@ -197,7 +200,10 @@ func (c *KokoroClient) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("tts worker unhealthy: status %d", resp.StatusCode)
 	}

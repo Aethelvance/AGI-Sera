@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strings"
@@ -201,7 +202,10 @@ func (r *JEVVibeReranker) scoreBatch(
 	if err != nil {
 		return nil, 0, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode >= 300 {
 		return nil, 0, fmt.Errorf("jev HTTP %d", resp.StatusCode)

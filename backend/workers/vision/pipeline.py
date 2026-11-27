@@ -160,15 +160,20 @@ class VisionPipeline:
         if not ready:
             return self.get_state()
 
-        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
-        frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if frame_bgr is None or frame_bgr.size == 0:
+        # Latest-frame-only backpressure: if a frame is already running on GPU, drop stale concurrent frames
+        # without burning CPU on JPEG decode or queuing threads behind _infer_lock.
+        if not self._infer_lock.acquire(blocking=False):
             return self.get_state()
 
-        h, w = frame_bgr.shape[:2]
-        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        try:
+            arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+            frame_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame_bgr is None or frame_bgr.size == 0:
+                return self.get_state()
 
-        with self._infer_lock:
+            h, w = frame_bgr.shape[:2]
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+
             now = time.monotonic()
             with self._state_lock:
                 if self._last_frame_ts > 0.0:
@@ -277,3 +282,5 @@ class VisionPipeline:
             with self._state_lock:
                 self._latest_state = state
             return state
+        finally:
+            self._infer_lock.release()

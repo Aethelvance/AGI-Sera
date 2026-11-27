@@ -5,12 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"agi-sera/backend/internal/perception/domain"
 )
+
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 8192))
+	_ = body.Close()
+}
 
 type HTTPClient struct {
 	baseURL string
@@ -33,7 +42,7 @@ func (c *HTTPClient) HealthCheck(ctx context.Context) (domain.VisionHealth, erro
 	if err != nil {
 		return domain.VisionHealth{}, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		return domain.VisionHealth{}, fmt.Errorf("vision worker health returned HTTP %d", resp.StatusCode)
 	}
@@ -53,7 +62,7 @@ func (c *HTTPClient) CurrentState(ctx context.Context) (domain.VisualPerceptionS
 	if err != nil {
 		return domain.VisualPerceptionState{}, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		return domain.VisualPerceptionState{}, fmt.Errorf("vision worker state returned HTTP %d", resp.StatusCode)
 	}
@@ -83,7 +92,7 @@ func (c *HTTPClient) AnalyzeFrame(
 	if err != nil {
 		return domain.VisualPerceptionState{}, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		return domain.VisualPerceptionState{}, fmt.Errorf("vision worker analyze returned HTTP %d", resp.StatusCode)
 	}
@@ -103,7 +112,7 @@ func (c *HTTPClient) Reset(ctx context.Context) (domain.VisualPerceptionState, e
 	if err != nil {
 		return domain.VisualPerceptionState{}, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		return domain.VisualPerceptionState{}, fmt.Errorf("vision worker reset returned HTTP %d", resp.StatusCode)
 	}

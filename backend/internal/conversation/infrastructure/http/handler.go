@@ -15,6 +15,7 @@ import (
 	lbapp "agi-sera/backend/internal/leaderboard/application"
 	musicapp "agi-sera/backend/internal/music/application"
 	perceptionapp "agi-sera/backend/internal/perception/application"
+	perceptiondomain "agi-sera/backend/internal/perception/domain"
 	turnapp "agi-sera/backend/internal/turngate/application"
 )
 
@@ -31,6 +32,11 @@ type Handler struct {
 	corsOrigin    string
 	modelName     string
 	voiceName     string
+
+	healthClient     *http.Client
+	visionAnalyzeSem chan struct{}
+	visionCacheMu    sync.RWMutex
+	lastVisionState  *perceptiondomain.VisualPerceptionState
 
 	prosodyMu     sync.Mutex
 	lastProsody   *domain.VocalProsody
@@ -72,18 +78,20 @@ func NewHandler(
 	corsOrigin, modelName, voiceName string,
 ) *Handler {
 	return &Handler{
-		askUseCase:    askUseCase,
-		tts:           tts,
-		visionUseCase: visionUseCase,
-		turnGate:      turnGate,
-		leaderboard:   leaderboard,
-		music:         music,
-		ttsURL:        strings.TrimRight(ttsURL, "/"),
-		sttURL:        strings.TrimRight(sttURL, "/"),
-		jevConfigured: jevConfigured,
-		corsOrigin:    corsOrigin,
-		modelName:     modelName,
-		voiceName:     voiceName,
+		askUseCase:       askUseCase,
+		tts:              tts,
+		visionUseCase:    visionUseCase,
+		turnGate:         turnGate,
+		leaderboard:      leaderboard,
+		music:            music,
+		ttsURL:           strings.TrimRight(ttsURL, "/"),
+		sttURL:           strings.TrimRight(sttURL, "/"),
+		jevConfigured:    jevConfigured,
+		corsOrigin:       corsOrigin,
+		modelName:        modelName,
+		voiceName:        voiceName,
+		healthClient:     &http.Client{Timeout: 2 * time.Second},
+		visionAnalyzeSem: make(chan struct{}, 1),
 	}
 }
 
@@ -126,14 +134,17 @@ func (h *Handler) withCORS(next http.Handler) http.Handler {
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	healthCtx, healthCancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer healthCancel()
+
 	ttsStatus := "ok"
-	if err := h.tts.HealthCheck(r.Context()); err != nil {
+	if err := h.tts.HealthCheck(healthCtx); err != nil {
 		ttsStatus = "unreachable"
 	}
 
 	visionStatus := "disabled"
 	if h.visionUseCase != nil {
-		if vh, err := h.visionUseCase.Health(r.Context()); err != nil {
+		if vh, err := h.visionUseCase.Health(healthCtx); err != nil {
 			visionStatus = "unreachable"
 		} else {
 			visionStatus = vh.Status
@@ -142,12 +153,17 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 	sttStatus := "disabled"
 	if h.sttURL != "" {
-		sttCtx, sttCancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+		sttCtx, sttCancel := context.WithTimeout(healthCtx, 1500*time.Millisecond)
 		req, _ := http.NewRequestWithContext(sttCtx, http.MethodGet, h.sttURL+"/health", nil)
-		resp, err := http.DefaultClient.Do(req)
+		client := h.healthClient
+		if client == nil {
+			client = http.DefaultClient
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			sttStatus = "unreachable"
 		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode < 300 {
 				sttStatus = "ok"
@@ -175,6 +191,22 @@ func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) cacheVisionState(state perceptiondomain.VisualPerceptionState) {
+	cp := state
+	h.visionCacheMu.Lock()
+	h.lastVisionState = &cp
+	h.visionCacheMu.Unlock()
+}
+
+func (h *Handler) cachedVisionState() (perceptiondomain.VisualPerceptionState, bool) {
+	h.visionCacheMu.RLock()
+	defer h.visionCacheMu.RUnlock()
+	if h.lastVisionState == nil {
+		return perceptiondomain.VisualPerceptionState{}, false
+	}
+	return *h.lastVisionState, true
+}
+
 func (h *Handler) handleVisionHealth(w http.ResponseWriter, r *http.Request) {
 	if h.visionUseCase == nil {
 		http.Error(w, "vision module unavailable", http.StatusServiceUnavailable)
@@ -199,6 +231,7 @@ func (h *Handler) handleVisionState(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "vision worker unreachable", http.StatusBadGateway)
 		return
 	}
+	h.cacheVisionState(state)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(state)
 }
@@ -213,11 +246,37 @@ func (h *Handler) handleVisionAnalyze(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid frame payload", http.StatusBadRequest)
 		return
 	}
+
+	// Latest-frame-only backpressure: allow at most 1 frame in flight to the GPU vision worker.
+	// If busy, return 200 OK with the latest cached state (never 429/503 which would trigger false UI errors).
+	if h.visionAnalyzeSem != nil {
+		select {
+		case h.visionAnalyzeSem <- struct{}{}:
+			defer func() { <-h.visionAnalyzeSem }()
+		default:
+			if cached, ok := h.cachedVisionState(); ok {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(cached)
+				return
+			}
+			snap, snapErr := h.visionUseCase.Snapshot(r.Context())
+			if snapErr != nil {
+				http.Error(w, "vision worker busy", http.StatusBadGateway)
+				return
+			}
+			h.cacheVisionState(snap)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(snap)
+			return
+		}
+	}
+
 	state, err := h.visionUseCase.AnalyzeFrame(r.Context(), jpegBytes)
 	if err != nil {
 		http.Error(w, "vision worker error", http.StatusBadGateway)
 		return
 	}
+	h.cacheVisionState(state)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(state)
 }
@@ -232,6 +291,7 @@ func (h *Handler) handleVisionReset(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "vision worker unreachable", http.StatusBadGateway)
 		return
 	}
+	h.cacheVisionState(state)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(state)
 }

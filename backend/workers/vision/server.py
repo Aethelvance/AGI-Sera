@@ -4,6 +4,9 @@ import asyncio
 from contextlib import asynccontextmanager
 import os
 
+# Configure PyTorch CUDA allocator before importing pipeline/detectors/torch to prevent multi-hour VRAM fragmentation.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 import uvicorn

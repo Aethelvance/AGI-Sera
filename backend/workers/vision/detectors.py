@@ -307,8 +307,12 @@ class OpenVocabObjectDetector:
         try:
             model = YOLOE(str(yoloe_path))
             model.to(self.device)
-            text_pe = model.get_text_pe(ALL_CURATED_PROMPTS)
-            model.set_classes(ALL_CURATED_PROMPTS, text_pe)
+            with torch.inference_mode():
+                text_pe = model.get_text_pe(ALL_CURATED_PROMPTS)
+                model.set_classes(ALL_CURATED_PROMPTS, text_pe)
+            del text_pe
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             self.backend_name = f"yoloe-11s-seg ({len(ALL_CURATED_PROMPTS)})"
             return model
         except Exception as exc:
@@ -316,7 +320,10 @@ class OpenVocabObjectDetector:
             world_path = YOLO_MODELS_DIR / "yolov8s-worldv2.pt"
             model = YOLOWorld(str(world_path))
             model.to(self.device)
-            model.set_classes(ALL_CURATED_PROMPTS)
+            with torch.inference_mode():
+                model.set_classes(ALL_CURATED_PROMPTS)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             self.backend_name = f"yolov8s-worldv2 ({len(ALL_CURATED_PROMPTS)})"
             return model
 
@@ -325,14 +332,16 @@ class OpenVocabObjectDetector:
         h, w = frame_bgr.shape[:2]
         frame_area = float(max(1, h * w))
 
-        preds = self._model.predict(
-            frame_bgr,
-            conf=0.26,
-            iou=0.45,
-            imgsz=512,
-            device=self.device,
-            verbose=False,
-        )
+        with torch.inference_mode():
+            preds = self._model.predict(
+                frame_bgr,
+                conf=0.26,
+                iou=0.45,
+                imgsz=512,
+                device=self.device,
+                retina_masks=False,
+                verbose=False,
+            )
         if not preds:
             return res
 
@@ -490,7 +499,7 @@ class ClothesSegmenter:
         if self.device.type == "cuda":
             pixel_values = pixel_values.half()
 
-        with torch.no_grad():
+        with torch.inference_mode():
             outputs = self._model(pixel_values=pixel_values)
             logits = torch.nn.functional.interpolate(
                 outputs.logits.float(),
@@ -506,7 +515,7 @@ class ClothesSegmenter:
         if int(upper_mask.sum()) >= 300:
             color_res = analyze_garment_color(frame_bgr, upper_mask)
             if color_res is not None:
-                result.upper_mask = upper_mask
+                # Do not retain full-frame upper_mask on cached ClothesSegResult to avoid holding per-frame arrays.
                 result.color_result = color_res
                 result.garment = RawGarment(
                     primary_color=color_res.primary.name,
@@ -594,7 +603,7 @@ class GenderClassifier:
         if self.device.type == "cuda":
             pixel_values = pixel_values.half()
 
-        with torch.no_grad():
+        with torch.inference_mode():
             logits = self._model(pixel_values=pixel_values).logits.float()
             probs = torch.softmax(logits, dim=-1)[0].cpu().numpy()
 

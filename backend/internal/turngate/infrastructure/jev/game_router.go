@@ -179,7 +179,7 @@ func (c *Client) RouteGameIntent(
 			LatencyMs: latencyMs,
 		}, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		return convdomain.GameRouteVerdict{
