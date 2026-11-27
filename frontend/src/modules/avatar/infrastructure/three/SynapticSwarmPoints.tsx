@@ -3,6 +3,7 @@ import { useFrame } from '@react-three/fiber'
 import { easing } from 'maath'
 import * as THREE from 'three'
 import { GenerateSynapticSwarmUseCase } from '../../application/GenerateSynapticSwarmUseCase'
+import type { GraphicsQualitySpec } from '../../domain/GraphicsQualityProfile'
 import { DEFAULT_SWARM_CONFIG } from '../../domain/SwarmConfig'
 import { InGameParticleOverlay } from '../../../game/domain/InGameParticleOverlay'
 import {
@@ -27,6 +28,8 @@ import {
   readTankControlState,
 } from '../../../vision/infrastructure/state/gestureBridge'
 import { useAvatarStore } from '../state/useAvatarStore'
+import ambientFragmentShader from './shaders/ambientNebula.frag'
+import ambientVertexShader from './shaders/ambientNebula.vert'
 import arcFragmentShader from './shaders/synapticArcs.frag'
 import arcVertexShader from './shaders/synapticArcs.vert'
 import fragmentShader from './shaders/synapticSwarm.frag'
@@ -41,10 +44,16 @@ import {
 const SPEAKING_HANGOVER_SECONDS = 0.28
 const INHALE_DURATION_SECONDS = 0.22
 const INHALE_REARM_SILENCE_SECONDS = 0.35
+const MAX_AMBIENT_GPU_PARTICLES = 12_000
 
-export function SynapticSwarmPoints() {
+interface SynapticSwarmPointsProps {
+  quality: GraphicsQualitySpec
+}
+
+export function SynapticSwarmPoints({ quality }: SynapticSwarmPointsProps) {
   const groupRef = useRef<THREE.Group>(null)
   const materialRef = useRef<THREE.ShaderMaterial>(null)
+  const ambientMaterialRef = useRef<THREE.ShaderMaterial>(null)
   const arcMeshRef = useRef<THREE.Mesh>(null)
   const arcMaterialRef = useRef<THREE.ShaderMaterial>(null)
   const arcEngineRef = useRef<SynapticArcEngine | null>(null)
@@ -129,6 +138,36 @@ export function SynapticSwarmPoints() {
     return buffer
   }, [])
 
+  // Extra 100% pure-GPU synaptic nebula layer (+6k on high, +12k on ultra -> up to 26,000 total particles, 0% CPU loop!)
+  const hasAmbientGpuLayer = quality.ambientGpuParticles > 0
+  const ambientGeometry = useMemo(() => {
+    if (!hasAmbientGpuLayer) return null
+    const useCase = new GenerateSynapticSwarmUseCase()
+    const extraField = useCase.execute({
+      particleCount: MAX_AMBIENT_GPU_PARTICLES,
+      radius: 2.55,
+      clusterCount: 16,
+      seed: 1337,
+    })
+    const buffer = new THREE.BufferGeometry()
+    buffer.setAttribute('position', new THREE.BufferAttribute(extraField.positions, 3))
+    buffer.setAttribute('aSeed', new THREE.BufferAttribute(extraField.seeds, 3))
+    buffer.setAttribute('aScale', new THREE.BufferAttribute(extraField.scales, 1))
+    buffer.setAttribute('aDensity', new THREE.BufferAttribute(extraField.densities, 1))
+    buffer.setDrawRange(0, MAX_AMBIENT_GPU_PARTICLES)
+    buffer.computeBoundingSphere()
+    return buffer
+  }, [hasAmbientGpuLayer])
+
+  useEffect(() => {
+    if (ambientGeometry) {
+      ambientGeometry.setDrawRange(
+        0,
+        Math.max(0, Math.min(MAX_AMBIENT_GPU_PARTICLES, quality.ambientGpuParticles)),
+      )
+    }
+  }, [ambientGeometry, quality.ambientGpuParticles])
+
   const uniforms = useMemo(() => {
     const { motion, visual } = useAvatarStore.getState()
     return {
@@ -140,6 +179,9 @@ export function SynapticSwarmPoints() {
       uBreathingAmplitude: { value: motion.breathingAmplitude },
       uPulseSpeed: { value: motion.pulseSpeed },
       uBaseSize: { value: motion.pointBaseSize },
+      uParticleDensity: { value: 1.0 },
+      uPointSizeBoost: { value: 1.0 },
+      uHaloBoost: { value: 1.0 },
       uGameBlend: { value: 0 },
       uPartyBlend: { value: 0 },
       uPartyExit: { value: 0 },
@@ -160,6 +202,28 @@ export function SynapticSwarmPoints() {
       uHarmonicStrength: { value: visual.harmonicStrength },
       uFollowThroughLag: { value: visual.followThroughLag },
       uColorMix: { value: visual.colorMix },
+      uIdleColor: { value: new THREE.Color(visual.idleColor) },
+      uCoreColor: { value: new THREE.Color(visual.speakingCoreColor) },
+      uAccentColor: { value: new THREE.Color(visual.speakingAccentColor) },
+    }
+  }, [])
+
+  const ambientUniforms = useMemo(() => {
+    const { motion, visual } = useAvatarStore.getState()
+    return {
+      uTime: { value: 0 },
+      uFlowTime: { value: 0 },
+      uPixelRatio: { value: 1 },
+      uBaseSize: { value: motion.pointBaseSize },
+      uHaloBoost: { value: 1.0 },
+      uVoiceLevel: { value: 0 },
+      uColorEnergy: { value: 0 },
+      uThinking: { value: 0 },
+      uGameBlend: { value: 0 },
+      uPartyBlend: { value: 0 },
+      uAlbumPrimary: { value: new THREE.Color('#52dcff') },
+      uAlbumAccent: { value: new THREE.Color('#f257c7') },
+      uAlbumPaletteBlend: { value: 0 },
       uIdleColor: { value: new THREE.Color(visual.idleColor) },
       uCoreColor: { value: new THREE.Color(visual.speakingCoreColor) },
       uAccentColor: { value: new THREE.Color(visual.speakingAccentColor) },
@@ -187,6 +251,12 @@ export function SynapticSwarmPoints() {
       arcsGeometry.dispose()
     }
   }, [pointsGeometry, arcsGeometry])
+
+  useEffect(() => {
+    return () => {
+      ambientGeometry?.dispose()
+    }
+  }, [ambientGeometry])
 
   useFrame((state, delta) => {
     const shader = materialRef.current
@@ -275,11 +345,15 @@ export function SynapticSwarmPoints() {
     shader.uniforms.uTime.value = nextTime
     shader.uniforms.uFlowTime.value = d.flowTime
     shader.uniforms.uDriftTime.value = d.driftTime
-    shader.uniforms.uPixelRatio.value = Math.min(state.gl.getPixelRatio(), 2)
+    const effectivePixelRatio = Math.min(state.gl.getPixelRatio(), quality.maxDpr)
+    shader.uniforms.uPixelRatio.value = effectivePixelRatio
     shader.uniforms.uTurbulence.value = motion.turbulence
     shader.uniforms.uBreathingAmplitude.value = motion.breathingAmplitude
     shader.uniforms.uPulseSpeed.value = motion.pulseSpeed
     shader.uniforms.uBaseSize.value = motion.pointBaseSize
+    shader.uniforms.uParticleDensity.value = quality.coreDensity
+    shader.uniforms.uPointSizeBoost.value = quality.pointSizeBoost
+    shader.uniforms.uHaloBoost.value = quality.shaderHaloBoost
 
     shader.uniforms.uVoiceLevel.value = d.level
     shader.uniforms.uVoiceLow.value = d.low
@@ -595,6 +669,31 @@ export function SynapticSwarmPoints() {
         : currentGameBlend + (targetGameBlend - currentGameBlend) * Math.min(1, safeDelta * 9.0)
     shader.uniforms.uGameBlend.value = Math.abs(nextGameBlend) < 0.001 ? 0 : nextGameBlend
 
+    // Sync lightweight 100% pure-GPU ambient synaptic nebula uniforms (zero JS particle loop!)
+    const amb = ambientMaterialRef.current
+    if (amb) {
+      amb.uniforms.uTime.value = nextTime
+      amb.uniforms.uFlowTime.value = d.flowTime
+      amb.uniforms.uPixelRatio.value = effectivePixelRatio
+      amb.uniforms.uBaseSize.value = motion.pointBaseSize
+      amb.uniforms.uHaloBoost.value = quality.shaderHaloBoost
+      amb.uniforms.uVoiceLevel.value = d.level
+      amb.uniforms.uColorEnergy.value = d.colorEnergy
+      amb.uniforms.uThinking.value = d.thinking
+      amb.uniforms.uGameBlend.value = shader.uniforms.uGameBlend.value
+      amb.uniforms.uPartyBlend.value = shader.uniforms.uPartyBlend.value
+      amb.uniforms.uAlbumPaletteBlend.value = shader.uniforms.uAlbumPaletteBlend.value
+      ;(amb.uniforms.uAlbumPrimary.value as THREE.Color).copy(
+        shader.uniforms.uAlbumPrimary.value as THREE.Color,
+      )
+      ;(amb.uniforms.uAlbumAccent.value as THREE.Color).copy(
+        shader.uniforms.uAlbumAccent.value as THREE.Color,
+      )
+      ;(amb.uniforms.uIdleColor.value as THREE.Color).set(visual.idleColor)
+      ;(amb.uniforms.uCoreColor.value as THREE.Color).set(visual.speakingCoreColor)
+      ;(amb.uniforms.uAccentColor.value as THREE.Color).set(visual.speakingAccentColor)
+    }
+
     // Step the organic electric lightning engine & sync illuminated cluster flares into the cloud
     const engine = arcEngineRef.current
     const arcMesh = arcMeshRef.current
@@ -668,6 +767,20 @@ export function SynapticSwarmPoints() {
           toneMapped={false}
         />
       </points>
+      {ambientGeometry && quality.ambientGpuParticles > 0 && (
+        <points geometry={ambientGeometry} frustumCulled={false}>
+          <shaderMaterial
+            ref={ambientMaterialRef}
+            vertexShader={ambientVertexShader}
+            fragmentShader={ambientFragmentShader}
+            uniforms={ambientUniforms}
+            transparent
+            depthWrite={false}
+            blending={THREE.AdditiveBlending}
+            toneMapped={false}
+          />
+        </points>
+      )}
       <mesh ref={arcMeshRef} geometry={arcsGeometry} visible={false} frustumCulled={false}>
         <shaderMaterial
           ref={arcMaterialRef}

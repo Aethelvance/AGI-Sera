@@ -22,6 +22,7 @@ type VisualAwareness struct {
 	HoldingLeft                []string
 	HoldingRight               []string
 	NearbyObjects              []string
+	EnvironmentPromptBlock     string
 }
 
 func (v VisualAwareness) FormatPromptBlock() string {

@@ -14,6 +14,8 @@ uniform float uTurbulence;
 uniform float uBreathingAmplitude;
 uniform float uPulseSpeed;
 uniform float uBaseSize;
+uniform float uParticleDensity;
+uniform float uPointSizeBoost;
 uniform float uGameBlend;
 uniform float uPartyBlend;
 uniform float uPartyExit;
@@ -132,38 +134,76 @@ float readNodeActivity(float clusterIdx) {
 }
 
 void main() {
+  // Adaptive hardware density gate: uniformly culls excess points before rasterization (0 fragment cost, zero clipped shapes)
+  if (aSeed.x > uParticleDensity) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    return;
+  }
+
+  float globalGame = smoothstep(0.0, 1.0, clamp(uGameBlend, 0.0, 1.0));
+  float isCloudReserved = step(aGameMeta.y, -0.05);
+  float smoothGame = globalGame * (1.0 - isCloudReserved);
+
+  // Fast-path when particle is 100% locked into Boot Cinematic, 3D Games, or Holograms:
+  // skips all 6 expensive 3D Simplex Noise evaluations (-80% vertex ALU cost!)
+  if (smoothGame >= 0.995) {
+    vec4 mvPosFast = modelViewMatrix * vec4(aGamePos, 1.0);
+    float depthFast = max(0.5, -mvPosFast.z);
+    vDensity = aDensity;
+    vPulse = 1.0;
+    vDepthAlpha = 1.0;
+    vColorHeat = 0.0;
+    vPeakEnergy = 0.0;
+    vGameColor = aGameColor;
+    vGameAlpha = aGameMeta.y;
+    vGameBlend = 1.0;
+    vPartyColor = vec3(0.0);
+    vPartyBlend = 0.0;
+    float gameSizeFast =
+      uBaseSize * 1.18 * uPointSizeBoost * max(0.01, aGameMeta.x) * uPixelRatio * (1.0 / max(1.8, depthFast));
+    gl_PointSize = clamp(gameSizeFast, aGameMeta.y <= 0.001 ? 0.0 : 1.45 * uPixelRatio, 24.0);
+    gl_Position = projectionMatrix * mvPosFast;
+    return;
+  }
+
   vec3 basePos = position;
   float radialDist = length(basePos);
   vec3 radialDir = basePos / max(radialDist, 0.0001);
 
-  // Seamless organic flow field (idle/speaking)
+  // Seamless organic flow field (skip when 100% in thinking river -> saves 3x 3D snoise)
   float t = uFlowTime + uVocalPhase * 0.24;
-  vec3 sampleCoord = basePos * 0.48 + vec3(0.0, t * 0.6, t * 0.35);
-  vec3 idleFlow = vec3(
-    snoise(sampleCoord),
-    snoise(sampleCoord + vec3(19.3, -7.1, 11.7)),
-    snoise(sampleCoord + vec3(-13.7, 23.4, -5.9))
-  );
+  vec3 idleFlow = vec3(0.0);
+  if (uThinking < 0.995) {
+    vec3 sampleCoord = basePos * 0.48 + vec3(0.0, t * 0.6, t * 0.35);
+    idleFlow = vec3(
+      snoise(sampleCoord),
+      snoise(sampleCoord + vec3(19.3, -7.1, 11.7)),
+      snoise(sampleCoord + vec3(-13.7, 23.4, -5.9))
+    );
+  }
 
-  // Cohesive river-like laminar currents during thinking:
-  // Low spatial frequency advected along a tilted 3D stream + curving curl eddy so neighboring dots glide together like water
-  vec3 riverDir = normalize(vec3(0.92, 0.22, -0.32));
-  vec3 riverCoord = basePos * 0.31 - riverDir * (uFlowTime * 1.18) + vec3(0.0, sin(uFlowTime * 0.4) * 0.35, 0.0);
-  vec3 rawRiver = vec3(
-    snoise(riverCoord),
-    snoise(riverCoord + vec3(11.4, -17.2, 6.8)),
-    snoise(riverCoord + vec3(-8.6, 14.9, -12.3))
-  );
-  // Subtle orbital stream tangent around a gently tilted axis so particles flow in silky ribbons through the cloud
-  vec3 streamAxis = normalize(vec3(0.18, 1.0, 0.24));
-  vec3 tangentRaw = cross(streamAxis, basePos);
-  float tangentLen = length(tangentRaw);
-  vec3 riverTangent = tangentLen > 0.001 ? (tangentRaw / tangentLen) : vec3(1.0, 0.0, 0.0);
-  float riverWave = sin(dot(basePos, vec3(0.85, 1.35, -0.55)) - uDriftTime * 2.15);
-  vec3 riverCurrent =
-    rawRiver * 0.68 +
-    cross(riverDir, rawRiver) * 0.46 +
-    riverTangent * (0.48 * riverWave + 0.36 * rawRiver.y);
+  // Cohesive river-like laminar currents during thinking (skip when uThinking == 0 -> saves 3x 3D snoise!)
+  float riverWave = 0.0;
+  vec3 riverCurrent = vec3(0.0);
+  if (uThinking > 0.005) {
+    vec3 riverDir = normalize(vec3(0.92, 0.22, -0.32));
+    vec3 riverCoord = basePos * 0.31 - riverDir * (uFlowTime * 1.18) + vec3(0.0, sin(uFlowTime * 0.4) * 0.35, 0.0);
+    vec3 rawRiver = vec3(
+      snoise(riverCoord),
+      snoise(riverCoord + vec3(11.4, -17.2, 6.8)),
+      snoise(riverCoord + vec3(-8.6, 14.9, -12.3))
+    );
+    vec3 streamAxis = normalize(vec3(0.18, 1.0, 0.24));
+    vec3 tangentRaw = cross(streamAxis, basePos);
+    float tangentLen = length(tangentRaw);
+    vec3 riverTangent = tangentLen > 0.001 ? (tangentRaw / tangentLen) : vec3(1.0, 0.0, 0.0);
+    riverWave = sin(dot(basePos, vec3(0.85, 1.35, -0.55)) - uDriftTime * 2.15);
+    riverCurrent =
+      rawRiver * 0.68 +
+      cross(riverDir, rawRiver) * 0.46 +
+      riverTangent * (0.48 * riverWave + 0.36 * rawRiver.y);
+  }
 
   vec3 flow = mix(idleFlow, riverCurrent, uThinking);
 
@@ -222,10 +262,6 @@ void main() {
   // Per-particle cloud reservation: aGameMeta.y < -0.05 keeps a particle inside Sera's living 3D synaptic cloud
   // while other particles sculpt 3D Karaoke lyrics. Expands into a deep rimless nebula (no stacked shell!)
   // and softly quiets particles inside the camera-to-text reading corridor so lyrics stay razor clean.
-  float globalGame = smoothstep(0.0, 1.0, clamp(uGameBlend, 0.0, 1.0));
-  float isCloudReserved = step(aGameMeta.y, -0.05);
-  float smoothGame = globalGame * (1.0 - isCloudReserved);
-
   float lyricClearMask = isCloudReserved * globalGame;
   vec3 expandedCloudPos = cloudPos * mix(1.0, 1.62, lyricClearMask);
 
@@ -300,10 +336,10 @@ void main() {
     1.0 + uVoiceLevel * 0.22 + uVoiceHigh * 0.14 * aSeed.z + innerSparkMask * uColorEnergy * 0.18;
   float nodeSizeBoost = 1.0 + nodeFlash * 0.42;
   float cloudPointSize =
-    uBaseSize * aScale * vocalSizeBoost * nodeSizeBoost * cloudSizeScale * uPixelRatio * (1.0 / max(1.6, depth));
+    uBaseSize * uPointSizeBoost * aScale * vocalSizeBoost * nodeSizeBoost * cloudSizeScale * uPixelRatio * (1.0 / max(1.6, depth));
   float gamePointSize =
-    uBaseSize * 1.18 * max(0.01, aGameMeta.x) * uPixelRatio * (1.0 / max(1.8, depth));
+    uBaseSize * 1.18 * uPointSizeBoost * max(0.01, aGameMeta.x) * uPixelRatio * (1.0 / max(1.8, depth));
   float pointSize = mix(cloudPointSize, gamePointSize, smoothGame);
-  gl_PointSize = clamp(pointSize, smoothGame > 0.5 && aGameMeta.y <= 0.001 ? 0.0 : 1.45 * uPixelRatio, 23.0);
+  gl_PointSize = clamp(pointSize, smoothGame > 0.5 && aGameMeta.y <= 0.001 ? 0.0 : 1.45 * uPixelRatio, 24.0);
   gl_Position = projectionMatrix * mvPosition;
 }

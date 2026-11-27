@@ -19,6 +19,7 @@ import (
 	httpadapter "agi-sera/backend/internal/conversation/infrastructure/http"
 	"agi-sera/backend/internal/conversation/infrastructure/llm"
 	"agi-sera/backend/internal/conversation/infrastructure/tts"
+	"agi-sera/backend/internal/conversation/infrastructure/weather"
 	lbapp "agi-sera/backend/internal/leaderboard/application"
 	lbstorage "agi-sera/backend/internal/leaderboard/infrastructure/storage"
 	musicapp "agi-sera/backend/internal/music/application"
@@ -230,6 +231,16 @@ func main() {
 		gameRouterPort,
 	)
 	askUseCase.SetDJCatalogProvider(djCatalogToConversationBridge{music: musicUseCase})
+	weatherCtx, cancelWeather := context.WithCancel(context.Background())
+	defer cancelWeather()
+	weatherProvider := weather.NewOpenMeteoProvider(weather.Config{
+		City:      cfg.WeatherCity,
+		Latitude:  cfg.WeatherLatitude,
+		Longitude: cfg.WeatherLongitude,
+		Timezone:  cfg.WeatherTimezone,
+	})
+	weatherProvider.StartBackgroundRefresh(weatherCtx)
+	askUseCase.SetEnvironmentProvider(weatherProvider)
 	turnGateUseCase := turnapp.NewEvaluateTurnUseCase(judgePort)
 
 	handler := httpadapter.NewHandler(

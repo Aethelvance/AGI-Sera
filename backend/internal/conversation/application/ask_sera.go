@@ -121,6 +121,7 @@ type AskSeraUseCase struct {
 	llm                 domain.LLMGatewayPort
 	tts                 domain.SpeechSynthesizerPort
 	visualProvider      domain.VisualContextProviderPort
+	envProvider         domain.EnvironmentContextProviderPort
 	leaderboardProvider domain.LeaderboardSummaryProviderPort
 	djCatalogProvider   domain.DJCatalogProviderPort
 	gameRouter          domain.GameRouterPort
@@ -161,6 +162,11 @@ func (uc *AskSeraUseCase) CurrentMood() domain.SessionMoodSnapshot {
 // SetDJCatalogProvider injects the read-only local karaoke track sampler for Sera's DJ role.
 func (uc *AskSeraUseCase) SetDJCatalogProvider(provider domain.DJCatalogProviderPort) {
 	uc.djCatalogProvider = provider
+}
+
+// SetEnvironmentProvider injects the cached real-time clock & weather provider (e.g. Ayacucho / America/Lima).
+func (uc *AskSeraUseCase) SetEnvironmentProvider(provider domain.EnvironmentContextProviderPort) {
+	uc.envProvider = provider
 }
 
 type queuedSentence struct {
@@ -215,7 +221,7 @@ func buildProactiveDirective(
 	case "boot_greeting":
 		period := dayPeriodSpanish(localHour)
 		return fmt.Sprintf(
-			"MOMENTO EN VIVO — ACABAS DE DESPERTAR: Acabas de abrir los ojos y aparecer en el espacio frente al usuario (momento del día: %s). NO llames herramientas. Improvisa con total frescura 1 o 2 frases cortas, vivas y con tu chispa rebelde-coqueta saludando al mundo o comentando lo bien que se siente despertar en esta %s (si ya ves a alguien frente a ti, puedes soltar un guiño natural sin sonar como escáner). Nunca recites funciones ni suenes como menú.",
+			"MOMENTO EN VIVO — ACABAS DE DESPERTAR: Acabas de abrir los ojos y aparecer en el espacio frente al usuario (momento del día: %s). NO llames herramientas. Improvisa con total frescura 1 o 2 frases cortas, vivas y con tu chispa rebelde-coqueta saludando al mundo o comentando esta %s (si tienes el clima real de tu ciudad o ya ves a alguien frente a ti, puedes soltar un guiño súper natural y ligero sin sonar como noticiero ni escáner). Nunca recites funciones ni suenes como menú.",
 			period,
 			period,
 		)
@@ -555,6 +561,9 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 	var awareness domain.VisualAwareness
 	if uc.visualProvider != nil {
 		awareness = uc.visualProvider.CurrentAwareness(pipelineCtx)
+	}
+	if uc.envProvider != nil {
+		awareness.EnvironmentPromptBlock = uc.envProvider.CurrentEnvironment(pipelineCtx).FormatPromptBlock()
 	}
 
 	// Update Sera's persistent homeostatic internal session mood based on live events & emotion cues

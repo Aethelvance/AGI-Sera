@@ -10,6 +10,7 @@ varying vec3 vPartyColor;
 varying float vPartyBlend;
 
 uniform float uVoiceLevel;
+uniform float uHaloBoost;
 uniform vec3 uIdleColor;
 uniform vec3 uCoreColor;
 uniform vec3 uAccentColor;
@@ -22,10 +23,10 @@ void main() {
     discard;
   }
 
-  // Crisp luminous core with smooth exponential halo falloff
+  // Crisp luminous core with smooth exponential halo falloff (boosted cleanly when post-process Bloom is off)
   float core = exp(-dist * dist * 24.0);
   float halo = smoothstep(0.5, 0.0, dist);
-  float shape = core * 0.85 + halo * halo * 0.38;
+  float shape = core * (0.85 * min(1.18, uHaloBoost)) + halo * halo * (0.38 * uHaloBoost);
 
   // 3-layer emissive color physics for Sera's Synaptic Swarm
   vec3 haloTint = mix(uIdleColor, uCoreColor, vColorHeat);

@@ -219,9 +219,9 @@ export function SeraChatBar() {
           </div>
         )}
 
-        {/* Sera's floating spoken subtitles (always clean & borderless) */}
+        {/* Sera's floating spoken subtitles (always clean & borderless, responsive for mobile portrait & projectors) */}
         {subtitle && (
-          <p className="max-w-xl px-4 text-center text-sm leading-relaxed text-[#f4f6fa]/88 drop-shadow-[0_2px_12px_rgba(0,0,0,0.95)]">
+          <p className="max-w-[min(36rem,calc(100vw-2.5rem))] px-3 text-center text-[13.5px] leading-relaxed text-[#f4f6fa]/90 drop-shadow-[0_2px_12px_rgba(0,0,0,0.95)] sm:px-4 sm:text-sm">
             {subtitle}
           </p>
         )}

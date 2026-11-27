@@ -250,7 +250,7 @@ export function VisionStreamerOverlay() {
       <div
         id={panelId}
         hidden={!isPreviewOpen}
-        className="pointer-events-auto w-[min(316px,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-white/10 bg-white/[0.04] shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md"
+        className="pointer-events-auto w-[min(272px,calc(100vw-1.5rem))] overflow-hidden rounded-2xl border border-white/10 bg-white/[0.04] shadow-[0_20px_50px_rgba(0,0,0,0.75)] backdrop-blur-md sm:w-[316px]"
       >
         <div className="relative aspect-video w-full bg-[#05060A]">
           <video

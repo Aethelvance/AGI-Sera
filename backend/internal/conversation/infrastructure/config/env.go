@@ -28,6 +28,10 @@ type Config struct {
 	SMTPFrom          string
 	SMTPUser          string
 	SMTPPassword      string
+	WeatherCity       string
+	WeatherLatitude   float64
+	WeatherLongitude  float64
+	WeatherTimezone   string
 }
 
 func Load(envPath string) (Config, error) {
@@ -67,6 +71,19 @@ func Load(envPath string) (Config, error) {
 		}
 	}
 
+	weatherLat := -13.1631
+	if rawLat := strings.TrimSpace(os.Getenv("WEATHER_LAT")); rawLat != "" {
+		if parsed, err := strconv.ParseFloat(rawLat, 64); err == nil {
+			weatherLat = parsed
+		}
+	}
+	weatherLon := -74.2236
+	if rawLon := strings.TrimSpace(os.Getenv("WEATHER_LON")); rawLon != "" {
+		if parsed, err := strconv.ParseFloat(rawLon, 64); err == nil {
+			weatherLon = parsed
+		}
+	}
+
 	return Config{
 		Port:              envOrDefault("PORT", "8787"),
 		CORSOrigin:        envOrDefault("CORS_ORIGIN", "http://localhost:5178"),
@@ -87,6 +104,10 @@ func Load(envPath string) (Config, error) {
 		SMTPFrom:          strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_FROM"), os.Getenv("SMTP_FROM"))),
 		SMTPUser:          strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_USER"), os.Getenv("SMTP_USER"))),
 		SMTPPassword:      strings.TrimSpace(firstNonEmpty(os.Getenv("CYLUK_SMTP_PASSWORD"), os.Getenv("SMTP_PASSWORD"))),
+		WeatherCity:       envOrDefault("WEATHER_CITY", "Ayacucho, Perú"),
+		WeatherLatitude:   weatherLat,
+		WeatherLongitude:  weatherLon,
+		WeatherTimezone:   envOrDefault("WEATHER_TZ", "America/Lima"),
 	}, nil
 }
 

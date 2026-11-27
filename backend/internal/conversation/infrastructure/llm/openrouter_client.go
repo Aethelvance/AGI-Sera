@@ -219,6 +219,12 @@ func (c *OpenRouterClient) StreamReply(
 			Content: awareness.FormatPromptBlock(),
 		},
 	)
+	if envBlock := strings.TrimSpace(awareness.EnvironmentPromptBlock); envBlock != "" {
+		messages = append(messages, chatMessage{
+			Role:    "system",
+			Content: envBlock,
+		})
+	}
 	if mood.DominantTone != "" {
 		messages = append(messages, chatMessage{
 			Role:    "system",
