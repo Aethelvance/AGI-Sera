@@ -134,8 +134,9 @@ float readNodeActivity(float clusterIdx) {
 }
 
 void main() {
-  // Adaptive hardware density gate: uniformly culls excess points before rasterization (0 fragment cost, zero clipped shapes)
-  if (aSeed.x > uParticleDensity) {
+  // Adaptive hardware density gate: aSeed.z is strictly in [0..1] (aSeed.x is [0..2*PI]!).
+  // Never cull a single particle when uParticleDensity >= 0.999.
+  if (uParticleDensity < 0.999 && aSeed.z > uParticleDensity) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     gl_PointSize = 0.0;
     return;
