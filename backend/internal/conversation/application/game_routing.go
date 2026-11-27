@@ -124,12 +124,12 @@ func resolveVoiceImitationRouting(
 		if !keepImitation && (explicitReset || confirmedResetAfterAsk || jevWantsReset) {
 			allowReset = true
 			blocks = append(blocks, fmt.Sprintf(
-				"Imitación de voz activa (%s): el usuario pidió regresar a tu voz normal. Llama inmediatamente a reset_voice() y responde ya con tu voz normal.",
+				"Voz imitada activa (%s): pidieron que vuelvas a tu voz normal. Llama inmediatamente a reset_voice() y responde ya con tu propia voz natural.",
 				activeName,
 			))
 		} else {
 			blocks = append(blocks, fmt.Sprintf(
-				"Imitación de voz activa: estás hablando con la voz clonada temporal de %s. Sigue charlando y cumpliendo lo que pida usando esa voz normalmente (NO cambies de voz).",
+				"Voz imitada activa: ahora mismo estás hablando con la voz de %s. Sigue charlando y cumpliendo lo que pidan con esa voz y tu misma picardía (NO cambies de voz).",
 				activeName,
 			))
 		}
@@ -141,11 +141,11 @@ func resolveVoiceImitationRouting(
 		if hasName {
 			allowStart = true
 			blocks = append(blocks,
-				"Imitación de voz en vivo (7 segundos): SÍ tienes la herramienta real start_voice_imitation(name) disponible en este turno y el usuario ya dio el nombre. Llama inmediatamente a start_voice_imitation(name) usando ese nombre exacto (nunca lo inventes) y dile con entusiasmo en 1 o 2 frases cortas que apenas empiece la cuenta regresiva en tus partículas hable seguido durante siete segundos para que puedas imitar su voz.",
+				"Imitación de voz en vivo (7 segundos): ya te dieron el nombre real de la persona. Llama inmediatamente a start_voice_imitation(name) usando ese nombre exacto (nunca lo inventes) y dile con chispa en 1 o 2 frases cortas que apenas empiece la cuenta regresiva en tus partículas hable seguido durante siete segundos para atrapar su voz.",
 			)
 		} else {
 			blocks = append(blocks,
-				"Imitación de voz en vivo (7 segundos): SÍ puedes imitar su voz en vivo, pero el usuario AÚN NO te ha dado un nombre. Pregúntale primero con chispa cómo se llama o qué nombre le ponemos para imitar su voz antes de iniciar la cuenta regresiva de siete segundos (NO digas que no puedes clonar su voz, ni digas que la cuenta regresiva ya empezó todavía).",
+				"Imitación de voz en vivo (7 segundos): SÍ puedes imitar su voz en vivo, solo te falta saber cómo se llama o qué nombre le ponemos antes de arrancar los siete segundos. Pregúntaselo con chispa y naturalidad (nunca digas que no puedes imitarla ni que la cuenta regresiva ya empezó).",
 			)
 		}
 	}

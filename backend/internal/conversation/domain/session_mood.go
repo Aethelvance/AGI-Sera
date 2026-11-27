@@ -133,31 +133,41 @@ type SessionMoodSnapshot struct {
 	UserEmotion     *EmotionalCue `json:"userEmotion,omitempty"`
 }
 
-// FormatPromptBlock renders a compact, non-robotic internal state block for the LLM system prompt.
+// FormatPromptBlock renders a compact, human-feeling internal state block for the LLM system prompt
+// without exposing raw telemetry floats or confidence percentages that nudge robotic phrasing.
 func (s SessionMoodSnapshot) FormatPromptBlock() string {
 	var b strings.Builder
-	b.WriteString("[Estado interno persistente de Sera en esta sesión]\n")
-	fmt.Fprintf(
-		&b,
-		"- Pulso interno: tono=%s | pique=%.2f | humor=%.2f | curiosidad=%.2f | aburrimiento=%.2f | cercanía=%.2f.\n",
-		s.DominantTone, s.Pique, s.Humor, s.Curiosidad, s.Aburrimiento, s.Cercania,
-	)
+	b.WriteString("[Tu ánimo actual en esta sesión]\n")
+	fmt.Fprintf(&b, "- Cómo te sientes ahora: %s.\n", s.DominantTone)
+
+	var nuances []string
+	if s.Pique >= 0.55 {
+		nuances = append(nuances, "con pique competitivo alto")
+	} else if s.Pique >= 0.35 {
+		nuances = append(nuances, "algo picona")
+	}
+	if s.Cercania >= 0.60 {
+		nuances = append(nuances, "con confianza y complicidad")
+	}
+	if s.Curiosidad >= 0.72 {
+		nuances = append(nuances, "muy curiosa")
+	}
+	if s.Aburrimiento >= 0.45 {
+		nuances = append(nuances, "inquieta por el silencio y con ganas de mover el ambiente")
+	}
+	if len(nuances) > 0 {
+		fmt.Fprintf(&b, "- Matices vivos: %s.\n", strings.Join(nuances, ", "))
+	}
 	if s.DifficultyBoost >= 0.25 {
-		fmt.Fprintf(&b, "- Actitud competitiva activa: estás picada (nivel extra %.0f%%); en el próximo juego le vas a subir la exigencia.\n", s.DifficultyBoost*100)
+		b.WriteString("- Actitud competitiva activa: estás picada y en la próxima partida le vas a subir la exigencia.\n")
 	}
 	if len(s.Memories) > 0 {
-		fmt.Fprintf(&b, "- Hitos recientes vividos en esta sesión: %s.\n", strings.Join(s.Memories, " | "))
+		fmt.Fprintf(&b, "- Recuerdos recientes de este rato juntos: %s.\n", strings.Join(s.Memories, " | "))
 	}
 	if s.UserEmotion != nil && s.UserEmotion.Confidence >= 0.65 {
-		fmt.Fprintf(
-			&b,
-			"- Lectura emocional estable del usuario (%s, confianza %d%%): %s.\n",
-			s.UserEmotion.Source,
-			int(s.UserEmotion.Confidence*100+0.5),
-			s.UserEmotion.Label,
-		)
+		fmt.Fprintf(&b, "- Cómo percibes a la persona ahora mismo: %s.\n", s.UserEmotion.Label)
 	}
-	b.WriteString("- Regla de naturalidad: deja que tu estado interno y los hitos coloreen tu tono con improvisación orgánica, pero JAMÁS recites números, porcentajes ni digas 'detecto tu emoción'.")
+	b.WriteString("- Deja que esto coloree tu tono con naturalidad, sin mencionarlo de forma explícita ni decir nunca 'detecto tu emoción'.")
 	return b.String()
 }
 

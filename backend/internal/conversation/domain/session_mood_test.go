@@ -76,3 +76,26 @@ func TestFuseEmotionalCueConservativeGuardrails(t *testing.T) {
 		t.Fatalf("expected high-confidence multimodal joyful cue, got %+v", joyful)
 	}
 }
+
+func TestSessionMoodPromptBlockOmitsRawTelemetryNumbers(t *testing.T) {
+	snap := SessionMoodSnapshot{
+		Pique:           0.62,
+		Humor:           0.70,
+		Curiosidad:      0.55,
+		Aburrimiento:    0.10,
+		Cercania:        0.65,
+		DifficultyBoost: 0.45,
+		DominantTone:    "picada y competitiva",
+		Memories:        []string{"Luis rompió el récord en Pong"},
+		UserEmotion:     &EmotionalCue{Label: "alegre y con energía alta", State: "alegre", Confidence: 0.88, Source: "multimodal"},
+	}
+	block := snap.FormatPromptBlock()
+	for _, forbidden := range []string{"0.62", "0.70", "88%", "45%"} {
+		if strings.Contains(block, forbidden) {
+			t.Errorf("prompt block leaked raw telemetry %q:\n%s", forbidden, block)
+		}
+	}
+	if !strings.Contains(block, "picada y competitiva") || !strings.Contains(block, "alegre y con energía alta") {
+		t.Errorf("prompt block missing qualitative mood/emotion cues:\n%s", block)
+	}
+}

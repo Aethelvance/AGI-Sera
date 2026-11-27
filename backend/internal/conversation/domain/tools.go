@@ -195,11 +195,11 @@ func (g LiveGameState) FormatPromptBlock() string {
 	}
 
 	return fmt.Sprintf(
-		"Estado del juego %s EN VIVO (partida en curso):\n"+
+		"Partida de %s EN VIVO (está corriendo ahora mismo):\n"+
 			"- Fase: %s. Jugador: %s.\n"+
 			"- Puntaje actual: %d puntos. %s%s\n"+
 			"- %s\n"+
-			"- Instrucción clave: La partida YA está corriendo mientras hablan. Responde rápido, animado y en una o dos frases cortas usando estos datos reales sin cortar el juego. Si el jugador bromea (por ejemplo 'me voy a morir' o 'me duelen los dedos'), síguele el juego y anímalo sin detener la partida.",
+			"- Reacción: La partida sigue viva mientras hablan. Responde rápida, animada y con tu chispa en una o dos frases cortas usando estos datos reales sin cortar el juego. Si bromea (por ejemplo 'me voy a morir' o 'me duelen los dedos'), síguele el juego sin detener la partida.",
 		GameDisplayLabel(g.GameID),
 		g.Phase,
 		g.PlayerName,

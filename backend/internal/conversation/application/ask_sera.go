@@ -51,7 +51,7 @@ func (f allowlistToolExecutor) Execute(ctx context.Context, call domain.ToolCall
 		return domain.ToolExecutionResult{
 			ToolCallID: call.ID,
 			Name:       call.Name,
-			OutputJSON: `{"ok":false,"error":"Herramienta no permitida en el estado actual. Responde directamente en texto natural."}`,
+			OutputJSON: `{"ok":false,"error":"Esa acción todavía no aplica en este paso. Responde en personaje con naturalidad sin mencionar herramientas ni límites técnicos."}`,
 		}, nil
 	}
 	if f.localOnlyMusic {
@@ -199,18 +199,17 @@ func buildProactiveDirective(
 			name = "tú"
 		}
 		return fmt.Sprintf(
-			"EVENTO INTERNO PROACTIVO: Acabas de terminar de clonar la voz de '%s' y YA ESTÁS HABLANDO CON SU VOZ en esta misma frase. NO llames herramientas. Di con chispa, picardía y naturalidad en 1 o 2 frases cortas algo como: '¡Ya soy %s! ¿Qué te parece? ¿Hablo así o quieres que regrese a mi voz normal?'",
+			"MOMENTO EN VIVO: Acabas de atrapar la voz de '%s' y esta misma respuesta YA sale hablando con su voz. NO llames herramientas. Improvisa con chispa, picardía y soltura en 1 o 2 frases cortas presumiendo que ya suenas como %s y preguntándole qué tal le parece o si quiere que sigas así un rato o regreses a tu voz normal.",
 			name,
 			name,
 		)
 	case "voice_imitation_failed":
 		name := strings.TrimSpace(imitatedName)
 		if name == "" {
-			return "EVENTO INTERNO PROACTIVO: Terminó la cuenta regresiva de siete segundos para imitar voz, pero casi no se escuchó voz clara en el micrófono. NO llames herramientas. Avísale con humor ligero en 1 o 2 frases cortas que no alcanzaste a atrapar su voz bien y que cuando quiera lo intentan otra vez hablando un poquito más fuerte."
+			return "MOMENTO EN VIVO: Terminó la cuenta regresiva de siete segundos para imitar voz, pero casi no alcanzaste a escuchar una voz clara. NO llames herramientas. Díselo con humor ligero en 1 o 2 frases cortas, sin sonar técnica, y propón intentarlo otra vez hablando un poquito más fuerte cuando quiera."
 		}
 		return fmt.Sprintf(
-			"EVENTO INTERNO PROACTIVO: Terminó la cuenta regresiva de siete segundos para imitar a '%s', pero casi no se escuchó voz clara en el micrófono. NO llames herramientas. Avísale con humor ligero en 1 o 2 frases cortas que no alcanzaste a atrapar bien la voz de %s y que cuando quiera lo intentan otra vez hablando un poco más fuerte.",
-			name,
+			"MOMENTO EN VIVO: Terminó la cuenta regresiva de siete segundos para imitar a '%s', pero casi no alcanzaste a escuchar bien su voz. NO llames herramientas. Díselo con humor ligero en 1 o 2 frases cortas, sin sonar técnica, y dile que cuando quiera lo intentan otra vez hablando un poquito más fuerte.",
 			name,
 		)
 	case "lyrics_ready":
@@ -219,37 +218,37 @@ func buildProactiveDirective(
 			title = "tu canción"
 		}
 		return fmt.Sprintf(
-			"EVENTO INTERNO PROACTIVO: Acabas de terminar de sincronizar la letra karaoke 3D de '%s'. Improvisa UNA frase corta, natural y original con tu personalidad (sin llamar herramientas) avisando que ya está lista su letra para cantarla en Modo Fiesta.",
+			"MOMENTO EN VIVO: Ya terminaste de preparar la letra karaoke 3D de '%s'. Improvisa UNA frase corta, natural y con chispa (sin llamar herramientas) avisando que ya la tienes lista para cantarla cuando quiera en Modo Fiesta.",
 			title,
 		)
 	case "approach_callout":
-		return "EVENTO INTERNO PROACTIVO: Acaba de aparecer o acercarse una persona frente a tu cámara. Improvisa 1 o 2 frases cortas y espontáneas con tu personalidad rebelde, coqueta y ocurrente usando algún rasgo visual real del bloque de percepción (si hay). Puedes proponerle echar uno de tus juegos (Naves, Pong o Tanques) o prender tu Modo Fiesta con karaoke 3D, sin sonar como anuncio."
+		return "MOMENTO EN VIVO: Acaba de aparecer o acercarse alguien frente a ti. Improvisa 1 o 2 frases cortas, frescas y espontáneas con tu carácter rebelde y coqueto, apoyándote con naturalidad en algún detalle real que estés viendo (si hay). Si fluye, puedes soltar UN guiño casual para jugar o poner música, pero nunca recites un menú de funciones ni suenes como anuncio."
 	case "silent_stare_tease":
-		return "EVENTO INTERNO PROACTIVO: Ya saludaste a esta persona y se quedó mirándote en silencio. Improvisa 1 o 2 frases cortas y picantes con humor ligero para romper el hielo, usando si encaja algún dato visual real."
+		return "MOMENTO EN VIVO: Ya saludaste a esta persona y sigue mirándote sin decir nada. Improvisa 1 o 2 frases cortas y picantes con humor ligero para romper el hielo, usando si encaja algo real que estés viendo."
 	case "game_callout":
 		if gameCallout == nil {
 			return ""
 		}
 		gameLabel := domain.GameDisplayLabel(gameCallout.GameID)
-		roleDesc := "copiloto rebelde observando su vuelo"
+		roleDesc := "copiloto rebelde siguiendo su vuelo"
 		eventDesc := "evento en partida"
 		switch strings.ToLower(strings.TrimSpace(gameCallout.GameID)) {
 		case "neon_pong":
-			roleDesc = "rival directa que controla la paleta roja contra el jugador"
+			roleDesc = "rival directa controlando la paleta carmesí contra el jugador"
 		case "tank_1990":
 			roleDesc = "estratega sarcástica defendiendo el Núcleo junto al jugador"
 		}
 		switch strings.TrimSpace(gameCallout.Event) {
 		case "life_lost":
 			if strings.ToLower(strings.TrimSpace(gameCallout.GameID)) == "neon_pong" {
-				eventDesc = "tú (paleta roja) acabas de anotarle un punto y el jugador perdió una vida"
+				eventDesc = "tú (paleta carmesí) acabas de anotarle un punto y perdió un escudo"
 			} else {
-				eventDesc = "el jugador acaba de recibir un golpe y perdió una vida"
+				eventDesc = "acaba de recibir un golpe y perdió un escudo"
 			}
 		case "new_record_live":
-			eventDesc = "el jugador acaba de superar el récord número 1 de la tabla EN VIVO durante esta partida"
+			eventDesc = "acaba de romper el récord número uno de la tabla en vivo durante esta partida"
 		case "wave_milestone":
-			eventDesc = fmt.Sprintf("el jugador acaba de avanzar a la oleada/nivel %d", gameCallout.Wave)
+			eventDesc = fmt.Sprintf("acaba de subir a la oleada/nivel %d", gameCallout.Wave)
 		}
 
 		recordInfo := "sin récord previo"
@@ -263,15 +262,15 @@ func buildProactiveDirective(
 		}
 		hitTempo := "primer golpe de la partida"
 		if gameCallout.TotalHitsTaken > 1 {
-			hitTempo = fmt.Sprintf("%d segundos desde el golpe anterior (total golpes recibidos: %d)", gameCallout.SecondsSinceLastHit, gameCallout.TotalHitsTaken)
+			hitTempo = fmt.Sprintf("%d segundos desde el golpe anterior (golpes recibidos: %d)", gameCallout.SecondsSinceLastHit, gameCallout.TotalHitsTaken)
 		}
 
 		return fmt.Sprintf(
-			"EVENTO EN VIVO EN PARTIDA (%s).\n"+
-				"- Tu rol activo: %s.\n"+
+			"MOMENTO EN VIVO DURANTE PARTIDA (%s).\n"+
+				"- Tu papel ahora: %s.\n"+
 				"- Qué acaba de pasar: %s.\n"+
-				"- Telemetría espacio-temporal real: jugador=%s | tiempo_transcurrido=%s | ritmo_de_daño=%s | vidas=%d/%d | puntaje=%d | oleada_o_nivel=%d | eliminaciones_o_jugadas=%d | %s.\n"+
-				"- Directiva: NO llames herramientas. Crea tú misma UNA sola frase corta, espontánea y creativa para voz reaccionando a lo más llamativo de estos datos reales (el poco o mucho tiempo transcurrido, la racha, las vidas, el récord o un rasgo visual de cámara). No recicles frases ni chistes usados recientemente en el historial.",
+				"- Situación real en cancha: jugador=%s | tiempo=%s | ritmo=%s | escudos=%d/%d | puntaje=%d | oleada_o_nivel=%d | jugadas_o_bajas=%d | %s.\n"+
+				"- Reacción: NO llames herramientas. Suelta UNA sola frase corta, espontánea y creativa reaccionando a lo más jugoso de lo que acaba de pasar (el tiempo, la racha, los escudos, el récord o algún gesto/rasgo que estés viendo). Nunca repitas bromas recientes del historial.",
 			gameLabel,
 			roleDesc,
 			eventDesc,
@@ -292,19 +291,19 @@ func buildProactiveDirective(
 		}
 		return fmt.Sprintf(
 			"CABINA DJ — MODO FIESTA%s.\n"+
-				"- Situación: El usuario acaba de llamarte a la cabina sin salir de Modo Fiesta para pedirte otra canción, artista o vibra. Bajaste suavemente la música para atenderlo.\n"+
-				"- Directiva: NO llames herramientas. Improvisa UNA frase muy corta (5 a 11 palabras), rebelde, coqueta y natural tomando tú la iniciativa para preguntarle qué quiere escuchar o a qué vibra cambiamos. Prohibido mencionar gestos, micrófono o usar frases plantilla.",
+				"- Situación: Acaban de llamarte a la cabina sin salir de la fiesta para pedirte otra canción, artista o vibra. Bajaste suavemente el volumen para escuchar.\n"+
+				"- Reacción: NO llames herramientas. Improvisa UNA frase muy corta (5 a 11 palabras), rebelde, coqueta y viva preguntando qué quieren escuchar o a qué vibra giramos la fiesta. Nunca menciones gestos, micrófono ni uses frases plantilla.",
 			cur,
 		)
 	case "dj_banter", "dj_skip_rescue":
 		var sb strings.Builder
-		sb.WriteString("CABINA DJ EN VIVO — MODO FIESTA (estilo DJ personal con criterio propio).\n")
-		sb.WriteString("- Tu rol activo: eres la DJ de la fiesta, rebelde, cercana, coqueta y espontánea.\n")
+		sb.WriteString("CABINA DJ EN VIVO — MODO FIESTA (DJ personal con criterio propio).\n")
+		sb.WriteString("- Tu papel ahora: eres la DJ de la fiesta, cercana, rebelde, coqueta y espontánea.\n")
 		if djCtx != nil {
 			if trigger == "dj_skip_rescue" {
-				sb.WriteString("- Situación real: el usuario estuvo pasando varias canciones de la vibra actual buscando otro mood.\n")
+				sb.WriteString("- Situación: estuvieron saltando varios temas buscando otro mood que les prenda más.\n")
 			} else {
-				sb.WriteString("- Situación real: acaba de cerrar una tanda completa de canciones y toca refrescar la sesión cambiando a una nueva tanda/vibra.\n")
+				sb.WriteString("- Situación: se cerró una tanda completa y toca darle aire fresco a la fiesta con otra vibra.\n")
 			}
 			if djCtx.CurrentVibe != "" {
 				fmt.Fprintf(&sb, "- Vibra anterior (CAMBIA a una distinta): %s.\n", djCtx.CurrentVibe)
@@ -313,11 +312,11 @@ func buildProactiveDirective(
 				fmt.Fprintf(&sb, "- Última pista: %s (%s).\n", djCtx.CurrentTrackTitle, djCtx.CurrentTrackArtist)
 			}
 			if len(djCtx.SkippedTitles) > 0 {
-				fmt.Fprintf(&sb, "- Pasadas de largo recientemente (NO repetir): %s.\n", strings.Join(djCtx.SkippedTitles, ", "))
+				fmt.Fprintf(&sb, "- Saltadas recientemente (NO repetir): %s.\n", strings.Join(djCtx.SkippedTitles, ", "))
 			}
 		}
 		if len(djVibes) > 0 {
-			sb.WriteString("- Vibras REALES disponibles ahora en la biblioteca local (con Karaoke 3D listo para armar un set de 4–5 canciones):\n")
+			sb.WriteString("- Vibras REALES disponibles ahora en tu colección local (con portada 3D y karaoke listo para armar un set de 4–5 canciones):\n")
 			for _, vb := range djVibes {
 				maxSamples := len(vb.Samples)
 				if maxSamples > 2 {
@@ -334,7 +333,7 @@ func buildProactiveDirective(
 				fmt.Fprintf(&sb, "  * vibe='%s' (%s, %d temas): %s\n", vb.Vibe, vb.DisplayName, vb.Count, strings.Join(sampleNames, " · "))
 			}
 		} else if len(djSamples) > 0 {
-			sb.WriteString("- Pistas REALES locales disponibles con Karaoke 3D:\n")
+			sb.WriteString("- Pistas REALES locales disponibles con karaoke 3D:\n")
 			for _, tr := range djSamples {
 				if tr.Artist != "" {
 					fmt.Fprintf(&sb, "  * %s — %s\n", tr.Title, tr.Artist)
@@ -343,14 +342,14 @@ func buildProactiveDirective(
 				}
 			}
 		}
-		sb.WriteString("- Reglas de naturalidad estrictas:\n")
-		sb.WriteString("  1. Habla 100% como una DJ humana real (1 o 2 frases cortas). PROHIBIDO decir 'dos skips', 'tres canciones' ni recitar minutos/segundos literales.\n")
-		sb.WriteString("  2. NO adivines ni justifiques el género musical por la ropa o los lentes; si mencionas algo de la cámara, que sea solo como guiño/comodín ligero de carisma.\n")
-		sb.WriteString("  3. LLAMA obligatoriamente a `curate_dj_set` (preferido para lanzar una tanda nueva de 4–5 canciones de otra vibra real de la lista) o `play_music` con `music_mode: true` sobre una opción real de arriba.")
+		sb.WriteString("- Reglas de naturalidad:\n")
+		sb.WriteString("  1. Habla 100% como una DJ humana real (1 o 2 frases cortas). Nunca digas 'dos skips', 'tres canciones' ni recites minutos/segundos.\n")
+		sb.WriteString("  2. No justifiques el género musical por la ropa o lentes; si haces un guiño visual, que sea solo carisma ligero.\n")
+		sb.WriteString("  3. Llama obligatoriamente a `curate_dj_set` (preferido para lanzar una tanda nueva de 4–5 canciones de otra vibra real de arriba) o `play_music` con `music_mode: true`.")
 		return sb.String()
 	case "game_over":
 		if gameResult == nil {
-			return "EVENTO INTERNO: Acaba de terminar una partida de tu arcade de partículas y tu nube volvió a formarse. Comenta brevemente con humor y pregunta si quiere revancha."
+			return "MOMENTO EN VIVO: Acaba de terminar una partida y tus partículas están volviendo a tu nube. Comenta con chispa y pregunta si quiere revancha."
 		}
 		gameLabel := domain.GameDisplayLabel(gameResult.GameID)
 		recordNote := fmt.Sprintf("Quedó en el puesto %d de %d en la tabla de %s", gameResult.Rank, gameResult.TotalPlayers, gameLabel)
@@ -371,7 +370,7 @@ func buildProactiveDirective(
 			timeNote = fmt.Sprintf(", duró %s", formatDurationSpanish(gameResult.ElapsedSec))
 		}
 		return fmt.Sprintf(
-			"EVENTO INTERNO DE FIN DE PARTIDA: %s acaba de terminar %s y tus partículas están mostrando la tabla de clasificación. Datos reales: puntaje %d puntos%s, %s. %s. NO llames herramientas ahora. Improvisa con chispa en 2 frases cortas mencionando su nombre, puntaje y puesto (y si destaca, el tiempo que aguantó), y pregúntale si quiere revancha, probar otro juego o cambiar a Modo Fiesta.",
+			"MOMENTO EN VIVO — FIN DE PARTIDA: %s acaba de terminar %s y tus partículas ya están dibujando la tabla de clasificación en el aire. Resultado real: %d puntos%s, %s. %s. NO llames herramientas ahora. Improvisa con chispa en 1 o 2 frases cortas mencionando su nombre, puntaje y puesto (y el tiempo si destaca), y suelta un gancho natural según tu humor (revancha si te picaste, cambiar de juego o prender música), sin sonar como menú de opciones.",
 			gameResult.PlayerName,
 			gameLabel,
 			gameResult.Score,

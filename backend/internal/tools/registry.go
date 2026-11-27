@@ -88,7 +88,7 @@ func (r *Registry) Definitions() []convdomain.ToolDefinition {
 		},
 		{
 			Name:        ToolPlayMusic,
-			Description: "Busca y reproduce una canción específica o una radio de un artista en el sistema de audio de Sera. Tiene búsqueda inteligente difusa en tu biblioteca local de más de 425 canciones (sonando al instante con karaoke 3D si ya la tienes, sin ir a YouTube); si no existe localmente, la descarga en segundo plano (máx. 10 min) y sincroniza su letra automáticamente.",
+			Description: "Busca y reproduce una canción específica o una radio de un artista en el sistema de audio de Sera. Tiene búsqueda inteligente difusa en tu colección local de más de 950 canciones (sonando al instante con portada 3D y karaoke sílaba por sílaba si ya la tienes, sin ir a YouTube); si no existe localmente, la descarga en segundo plano (máx. 10 min) y sincroniza su letra automáticamente.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -98,11 +98,11 @@ func (r *Registry) Definitions() []convdomain.ToolDefinition {
 					},
 					"music_mode": map[string]any{
 						"type":        "boolean",
-						"description": "true si el usuario pidió Modo Fiesta, Karaoke o Modo Música inmersivo (colores neón, karaoke 3D, volumen hasta 200% con gesto V, crossfade con palma+pinza y salida con 2 palmas arriba); false para música de fondo en Modo Ambiente.",
+						"description": "true si pidió Modo Fiesta, Karaoke o Modo Música inmersivo (nebulosa neón, portada 3D bailando con el beat, karaoke 3D, volumen hasta 200% con gesto V, crossfade con palma+pinza y salida con 2 palmas arriba); false para música de fondo en Modo Ambiente.",
 					},
 					"by_artist": map[string]any{
 						"type":        "boolean",
-						"description": "true si el usuario pidió escuchar música variada de un artista ('ponme canciones de Karol G', 'pon algo de La Rosé', 'música de Avicii') en lugar de una canción específica.",
+						"description": "true si pidió escuchar música variada de un artista ('ponme canciones de Karol G', 'pon algo de Rosé', 'música de Avicii') en lugar de una canción específica.",
 					},
 				},
 				"required": []string{"query"},
@@ -110,7 +110,7 @@ func (r *Registry) Definitions() []convdomain.ToolDefinition {
 		},
 		{
 			Name:        ToolCurateDJSet,
-			Description: "Arma y reproduce al instante una lista coherente de entre 5 y 20 canciones locales con Karaoke 3D (evaluadas por JEV leyendo sus letras reales) que encajen con una vibra, género, emoción o situación libre (ej. 'corazón roto', 'perreo', 'manejar de noche', 'pop dance', 'rock en español', 'electrónica', 'chill'). Tú decides cuántas canciones incluir en set_size (5 para tanda ágil, 10–20 para playlist más larga) y opcionalmente con qué artista abrir en lead_artist.",
+			Description: "Arma y reproduce al instante una lista coherente de entre 5 y 20 canciones locales con portada 3D y karaoke (elegidas leyendo sus letras reales) que encajen con una vibra, género, emoción o situación libre (ej. 'corazón roto', 'perreo', 'manejar de noche', 'pop dance', 'rock en español', 'electrónica', 'chill'). Tú decides cuántas canciones incluir en set_size (5 para tanda ágil, 10–20 para playlist más larga) y opcionalmente con qué artista abrir en lead_artist.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
