@@ -326,6 +326,7 @@ type askRequest struct {
 	Voice             string                     `json:"voice,omitempty"`
 	ImitatedVoiceName string                     `json:"imitatedVoiceName,omitempty"`
 	ProactiveTrigger  string                     `json:"proactiveTrigger"`
+	LocalHour         *int                       `json:"localHour,omitempty"`
 	KnownPlayerName   string                     `json:"knownPlayerName,omitempty"`
 	LyricsReadyTitle  string                     `json:"lyricsReadyTitle,omitempty"`
 	GameResult        *domain.GameOverContext    `json:"gameResult,omitempty"`
@@ -449,6 +450,7 @@ func (h *Handler) handleAsk(w http.ResponseWriter, r *http.Request) {
 		Voice:             body.Voice,
 		ImitatedVoiceName: body.ImitatedVoiceName,
 		ProactiveTrigger:  body.ProactiveTrigger,
+		LocalHour:         body.LocalHour,
 		KnownPlayerName:   body.KnownPlayerName,
 		LyricsReadyTitle:  body.LyricsReadyTitle,
 		GameResult:        body.GameResult,

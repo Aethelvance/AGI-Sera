@@ -19,6 +19,7 @@ import {
   getPartyExitProgress,
   useMusicStore,
 } from '../../../music/infrastructure/state/useMusicStore'
+import { bootCinematic } from '../../../particles/infrastructure/BootCinematicEngine'
 import { particleHologram } from '../../../particles/infrastructure/ParticleHologramEngine'
 import {
   readDualPinchState,
@@ -48,7 +49,7 @@ export function SynapticSwarmPoints() {
   const arcMaterialRef = useRef<THREE.ShaderMaterial>(null)
   const arcEngineRef = useRef<SynapticArcEngine | null>(null)
   const inGameOverlayRef = useRef<InGameParticleOverlay>(new InGameParticleOverlay())
-  const prevParticleStageRef = useRef<'cloud' | 'game' | 'hologram' | 'karaoke' | 'album_art'>('cloud')
+  const prevParticleStageRef = useRef<'cloud' | 'boot' | 'game' | 'hologram' | 'karaoke' | 'album_art'>('cloud')
   const lastGameActiveAtRef = useRef<number>(-10)
   const gameSnapshotRef = useRef<{ pos: Float32Array; meta: Float32Array } | null>(null)
   const scratchRef = useRef({
@@ -299,13 +300,14 @@ export function SynapticSwarmPoints() {
     ;(shader.uniforms.uCoreColor.value as THREE.Color).set(visual.speakingCoreColor)
     ;(shader.uniforms.uAccentColor.value as THREE.Color).set(visual.speakingAccentColor)
 
-    // Step active 14k-particle mode (Priority: Mini-Game > 3D Hologram > 3D Album Art (intro/bridge) > 3D Karaoke > Synaptic Cloud)
+    // Step active 14k-particle mode (Priority: Boot Cinematic > Mini-Game > 3D Hologram > 3D Album Art > 3D Karaoke > Synaptic Cloud)
+    const bootActive = bootCinematic.isActive()
     const activeGame = getActiveGameEngine()
-    const gameActive = activeGame.isActive()
-    let hologramActive = !gameActive && particleHologram.isActive()
+    const gameActive = !bootActive && activeGame.isActive()
+    let hologramActive = !bootActive && !gameActive && particleHologram.isActive()
     const karaoke = getKaraokeEngine()
     const albumArt = getAlbumArtEngine()
-    const partyActive = music.musicMode && !gameActive
+    const partyActive = !bootActive && music.musicMode && !gameActive
     const exitProgress = partyActive ? getPartyExitProgress() : 0
     const musicTimeMs = partyActive ? getMusicPlaybackTimeMs() : 0
 
@@ -345,7 +347,43 @@ export function SynapticSwarmPoints() {
     const prevStage = prevParticleStageRef.current
     const currentGameBlend = shader.uniforms.uGameBlend.value as number
 
-    if (gameActive) {
+    if (bootActive) {
+      const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
+      const gameColAttr = pointsGeometry.getAttribute('aGameColor') as THREE.BufferAttribute
+      const gameMetaAttr = pointsGeometry.getAttribute('aGameMeta') as THREE.BufferAttribute
+      const posArr = gamePosAttr.array as Float32Array
+      const colArr = gameColAttr.array as Float32Array
+      const metaArr = gameMetaAttr.array as Float32Array
+
+      const sc = scratchRef.current
+      if (groupRef.current) {
+        sc.invGroupQ.copy(groupRef.current.quaternion).invert()
+        sc.relCamQ.copy(sc.invGroupQ).multiply(state.camera.quaternion)
+      } else {
+        sc.relCamQ.copy(state.camera.quaternion)
+      }
+      sc.right.set(1, 0, 0).applyQuaternion(sc.relCamQ).normalize()
+      sc.up.set(0, 1, 0).applyQuaternion(sc.relCamQ).normalize()
+      sc.forward.set(0, 0, 1).applyQuaternion(sc.relCamQ).normalize()
+      const camBasis = sc.camBasis
+      camBasis.rx = sc.right.x
+      camBasis.ry = sc.right.y
+      camBasis.rz = sc.right.z
+      camBasis.ux = sc.up.x
+      camBasis.uy = sc.up.y
+      camBasis.uz = sc.up.z
+      camBasis.fx = sc.forward.x
+      camBasis.fy = sc.forward.y
+      camBasis.fz = sc.forward.z
+
+      bootCinematic.step(safeDelta, posArr, colArr, metaArr, camBasis)
+      if (bootCinematic.getVisualBlend() > 0.002) {
+        gamePosAttr.needsUpdate = true
+        gameColAttr.needsUpdate = true
+        gameMetaAttr.needsUpdate = true
+      }
+      prevParticleStageRef.current = 'boot'
+    } else if (gameActive) {
       const gamePosAttr = pointsGeometry.getAttribute('aGamePos') as THREE.BufferAttribute
       const gameColAttr = pointsGeometry.getAttribute('aGameColor') as THREE.BufferAttribute
       const gameMetaAttr = pointsGeometry.getAttribute('aGameMeta') as THREE.BufferAttribute
@@ -539,18 +577,22 @@ export function SynapticSwarmPoints() {
             : 'cloud'
     }
 
-    const targetGameBlend = gameActive
-      ? activeGame.getVisualBlend()
-      : hologramActive
-        ? particleHologram.getVisualBlend()
-        : albumArtActive
-          ? albumArt.getVisualBlend()
-          : karaokeActive
-            ? karaoke.getVisualBlend()
-            : 0
-    const nextGameBlend = directHandoffBlendLock
-      ? Math.max(currentGameBlend, targetGameBlend)
-      : currentGameBlend + (targetGameBlend - currentGameBlend) * Math.min(1, safeDelta * 9.0)
+    const targetGameBlend = bootActive
+      ? bootCinematic.getVisualBlend()
+      : gameActive
+        ? activeGame.getVisualBlend()
+        : hologramActive
+          ? particleHologram.getVisualBlend()
+          : albumArtActive
+            ? albumArt.getVisualBlend()
+            : karaokeActive
+              ? karaoke.getVisualBlend()
+              : 0
+    const nextGameBlend = bootActive
+      ? targetGameBlend
+      : directHandoffBlendLock
+        ? Math.max(currentGameBlend, targetGameBlend)
+        : currentGameBlend + (targetGameBlend - currentGameBlend) * Math.min(1, safeDelta * 9.0)
     shader.uniforms.uGameBlend.value = Math.abs(nextGameBlend) < 0.001 ? 0 : nextGameBlend
 
     // Step the organic electric lightning engine & sync illuminated cluster flares into the cloud
@@ -592,7 +634,7 @@ export function SynapticSwarmPoints() {
     }
 
     if (groupRef.current) {
-      if (gameActive || hologramActive) {
+      if (bootActive || gameActive || hologramActive) {
         // Lock arcade games & 3D particle holograms squarely facing the camera
         const levelRate = 1 - Math.exp(-8.5 * safeDelta)
         groupRef.current.rotation.y += (0 - groupRef.current.rotation.y) * levelRate

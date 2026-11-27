@@ -150,6 +150,7 @@ interface AvatarStoreState {
     extrasOrTitle?: string | ProactiveContextExtras,
   ) => Promise<void>
   reportGameOver: (result: GameOverPayload) => Promise<void>
+  prepareAudio: () => Promise<void>
   stopConversation: () => void
   sampleVoice: () => VoiceSignal
 }
@@ -576,6 +577,10 @@ export const useAvatarStore = create<AvatarStoreState>((set, get) => {
           }
         }
       }
+    },
+
+    prepareAudio: async () => {
+      await askSeraUseCase.prepareAudio()
     },
 
     stopConversation: () => {

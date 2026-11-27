@@ -72,6 +72,7 @@ export class SseConversationAdapter implements ConversationPort {
         ...(extras?.facialExpression ? { facialExpression: extras.facialExpression } : {}),
         ...(extras?.voice ? { voice: extras.voice } : {}),
         ...(extras?.imitatedVoiceName ? { imitatedVoiceName: extras.imitatedVoiceName } : {}),
+        ...(typeof extras?.localHour === 'number' ? { localHour: extras.localHour } : {}),
       }),
       signal,
     })

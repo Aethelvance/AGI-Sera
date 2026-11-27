@@ -41,6 +41,7 @@ interface VisionStoreState {
   toggleProactive: () => void
   setGesturesReady: (ready: boolean) => void
   setActiveGesture: (mode: ActiveGestureMode) => void
+  markBootGreetingHandled: () => void
   submitFrame: (jpegBlob: Blob, signal?: AbortSignal) => Promise<void>
 }
 
@@ -203,6 +204,11 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
     if (get().activeGesture !== mode) {
       set({ activeGesture: mode })
     }
+  },
+
+  markBootGreetingHandled: () => {
+    proactiveEngine.notifyUserInteracted()
+    set({ proactiveStage: proactiveEngine.getStage() })
   },
 
   submitFrame: async (jpegBlob, signal) => {

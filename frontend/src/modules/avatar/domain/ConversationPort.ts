@@ -94,6 +94,8 @@ export interface ProactiveContextExtras {
   readonly facialExpression?: FacialExpressionPayload
   readonly voice?: string
   readonly imitatedVoiceName?: string
+  readonly localHour?: number
+  readonly deferPlaybackUntilMs?: number
 }
 
 export interface LiveGameContext {
@@ -119,6 +121,7 @@ export interface ConversationStreamHandlers {
 }
 
 export type ProactiveTrigger =
+  | 'boot_greeting'
   | 'approach_callout'
   | 'silent_stare_tease'
   | 'game_over'

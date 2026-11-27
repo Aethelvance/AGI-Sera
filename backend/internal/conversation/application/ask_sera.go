@@ -18,7 +18,8 @@ type AskSeraInput struct {
 	History           []domain.HistoryMessage
 	Voice             string
 	ImitatedVoiceName string                     // optional: active ephemeral imitated person's name (in-memory session only)
-	ProactiveTrigger  string                     // optional: "approach_callout" | "silent_stare_tease" | "game_over" | "game_callout" | "lyrics_ready" | "dj_listen_prompt" | "dj_banter" | "dj_skip_rescue" | "voice_imitation_ready" | "voice_imitation_failed"
+	ProactiveTrigger  string                     // optional: "boot_greeting" | "approach_callout" | "silent_stare_tease" | "game_over" | "game_callout" | "lyrics_ready" | "dj_listen_prompt" | "dj_banter" | "dj_skip_rescue" | "voice_imitation_ready" | "voice_imitation_failed"
+	LocalHour         *int                       // optional: user's browser local hour (0-23) for natural boot_greeting time-of-day awareness
 	KnownPlayerName   string                     // optional: remembers the active session player's name across matches
 	LyricsReadyTitle  string                     // populated when ProactiveTrigger == "lyrics_ready"
 	GameResult        *domain.GameOverContext    // populated when ProactiveTrigger == "game_over"
@@ -182,6 +183,23 @@ func formatDurationSpanish(sec int) string {
 	return fmt.Sprintf("%d min %d s", m, s)
 }
 
+func dayPeriodSpanish(localHour *int) string {
+	h := time.Now().Hour()
+	if localHour != nil && *localHour >= 0 && *localHour <= 23 {
+		h = *localHour
+	}
+	switch {
+	case h >= 5 && h < 12:
+		return "mañana"
+	case h >= 12 && h < 19:
+		return "tarde"
+	case h >= 19 && h <= 23:
+		return "noche"
+	default:
+		return "madrugada"
+	}
+}
+
 func buildProactiveDirective(
 	trigger string,
 	gameResult *domain.GameOverContext,
@@ -191,8 +209,16 @@ func buildProactiveDirective(
 	djVibes []domain.DJVibeOption,
 	lyricsTitle string,
 	imitatedName string,
+	localHour *int,
 ) string {
 	switch strings.TrimSpace(trigger) {
+	case "boot_greeting":
+		period := dayPeriodSpanish(localHour)
+		return fmt.Sprintf(
+			"MOMENTO EN VIVO — ACABAS DE DESPERTAR: Acabas de abrir los ojos y aparecer en el espacio frente al usuario (momento del día: %s). NO llames herramientas. Improvisa con total frescura 1 o 2 frases cortas, vivas y con tu chispa rebelde-coqueta saludando al mundo o comentando lo bien que se siente despertar en esta %s (si ya ves a alguien frente a ti, puedes soltar un guiño natural sin sonar como escáner). Nunca recites funciones ni suenes como menú.",
+			period,
+			period,
+		)
 	case "voice_imitation_ready":
 		name := strings.TrimSpace(imitatedName)
 		if name == "" {
@@ -405,7 +431,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 			djVibes = uc.djCatalogProvider.SampleVibeBuckets(ctx, excludeVibe, exclude)
 			djSamples = uc.djCatalogProvider.SamplePartyTracks(ctx, exclude, 10)
 		}
-		rawPrompt = buildProactiveDirective(trigger, input.GameResult, input.GameCallout, input.DJContext, djSamples, djVibes, input.LyricsReadyTitle, input.ImitatedVoiceName)
+		rawPrompt = buildProactiveDirective(trigger, input.GameResult, input.GameCallout, input.DJContext, djSamples, djVibes, input.LyricsReadyTitle, input.ImitatedVoiceName, input.LocalHour)
 	} else if input.DJContext != nil && input.DJContext.BoothRequest && rawPrompt != "" {
 		// User spoke directly inside the Modo Fiesta DJ Booth (🤘 + ✋): wrap with live booth context
 		// so open-ended mood/artist/song requests stay seamlessly inside Modo Fiesta.

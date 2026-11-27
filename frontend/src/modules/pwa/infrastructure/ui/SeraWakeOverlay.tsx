@@ -1,115 +1,181 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useAvatarStore } from '../../../avatar/infrastructure/state/useAvatarStore'
 import { useMusicStore } from '../../../music/infrastructure/state/useMusicStore'
+import { BootCinematicAudio } from '../../../particles/infrastructure/BootCinematicAudio'
+import {
+  BOOT_TOTAL_DURATION,
+  bootCinematic,
+} from '../../../particles/infrastructure/BootCinematicEngine'
 import { useVisionStore } from '../../../vision/infrastructure/state/useVisionStore'
 import { useVoiceStore } from '../../../voice/infrastructure/state/useVoiceStore'
-import { IsotipoMark } from './IsotipoMark'
 
-const MIN_SPLASH_MS = 700
-const FADE_OUT_MS = 480
+const BRIEF_THINKING_HOLD_SEC = 0.62
 
 interface SeraWakeOverlayProps {
   ready: boolean
 }
 
 /**
- * Fullscreen obsidian boot & single-tap Zero-HUD wake surface:
- * 1. Displays the spinning AGI-Sera hourglass isotipo while Three.js mounts.
- * 2. Once ready, one tap anywhere (or Enter/Space) unlocks browser Web Audio,
- *    auto-activates Microphone + Silent Camera (no PiP) + ambient music,
- *    and fades away completely leaving 100% pure obsidian + 14,000 particles.
+ * Zero-button AAA boot cinematic director for AGI-Sera:
+ *  - Launches the 5.55s 14,000-particle "AGI SERA" cinematic + procedural Web Audio score
+ *    the instant Three.js mounts (no "Click to wake" gate).
+ *  - Pre-warms silent camera at t = 2.55s and pre-fetches Sera's improvised `boot_greeting`
+ *    at t = 4.25s with a calibrated playback gate so the title dissolves cleanly into a brief
+ *    ~0.62s electric-white Thinking river before Sera speaks her opening greeting.
+ *  - Auto-activates microphone on handoff and starts ambient music gently after her greeting ends.
+ *  - Renders only subtle retractive letterbox bars during the intro, then unmounts completely.
  */
 export function SeraWakeOverlay({ ready }: SeraWakeOverlayProps) {
-  const [minElapsed, setMinElapsed] = useState(false)
-  const [awakened, setAwakened] = useState(false)
   const [unmounted, setUnmounted] = useState(false)
-  const wokeRef = useRef(false)
+  const topBarRef = useRef<HTMLDivElement | null>(null)
+  const bottomBarRef = useRef<HTMLDivElement | null>(null)
+  const completedRef = useRef(false)
+  const audioRef = useRef<BootCinematicAudio | null>(null)
 
+  // Passive one-time fallback unlock ONLY if the browser suspended Web Audio on a cold F5 reload
   useEffect(() => {
-    const timer = window.setTimeout(() => setMinElapsed(true), MIN_SPLASH_MS)
-    return () => window.clearTimeout(timer)
-  }, [])
-
-  const isBootReady = ready && minElapsed
-
-  const handleWake = useCallback(() => {
-    if (wokeRef.current) return
-    wokeRef.current = true
-    setAwakened(true)
-
-    // Activate all three sensory channels seamlessly inside the user gesture
-    void useVoiceStore.getState().startMic()
-    void useVisionStore.getState().requestCamera()
-    void useMusicStore.getState().startAmbientNow()
+    const unlockOnce = () => {
+      void useAvatarStore.getState().prepareAudio().catch(() => {})
+    }
+    window.addEventListener('pointerdown', unlockOnce, { once: true, passive: true })
+    window.addEventListener('keydown', unlockOnce, { once: true, passive: true })
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnce)
+      window.removeEventListener('keydown', unlockOnce)
+    }
   }, [])
 
   useEffect(() => {
-    if (!isBootReady || awakened) return
+    if (!ready || completedRef.current) return
+
+    const audio = new BootCinematicAudio()
+    audioRef.current = audio
+
+    let ambientTimer: number | null = null
+    let greetingUnsub: (() => void) | null = null
+    let ambientStarted = false
+
+    const startAmbientSafely = () => {
+      if (ambientStarted) return
+      ambientStarted = true
+      if (ambientTimer !== null) {
+        window.clearTimeout(ambientTimer)
+        ambientTimer = null
+      }
+      if (greetingUnsub) {
+        greetingUnsub()
+        greetingUnsub = null
+      }
+      void useMusicStore.getState().startAmbientNow()
+    }
+
+    const scheduleAmbientAfterGreeting = () => {
+      let sawSpeaking = useAvatarStore.getState().stream.status === 'playing'
+      greetingUnsub = useAvatarStore.subscribe((state) => {
+        if (state.stream.status === 'playing' || state.mode === 'speaking') {
+          sawSpeaking = true
+          return
+        }
+        if (sawSpeaking && !state.isRequesting && state.mode === 'idle') {
+          if (ambientTimer !== null) window.clearTimeout(ambientTimer)
+          ambientTimer = window.setTimeout(startAmbientSafely, 450)
+        }
+      })
+      // Safety ceiling: start ambient music even if greeting finished early or errored
+      ambientTimer = window.setTimeout(startAmbientSafely, 10_000)
+    }
+
+    const handleSkip = () => {
+      if (!bootCinematic.isActive()) return
+      audio.stop()
+      bootCinematic.skip()
+    }
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault()
-        handleWake()
+      if (event.key === 'Escape') {
+        handleSkip()
       }
     }
+    const onDblClick = () => {
+      handleSkip()
+    }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isBootReady, awakened, handleWake])
+    window.addEventListener('dblclick', onDblClick)
 
-  useEffect(() => {
-    if (!awakened) return
-    const unmountTimer = window.setTimeout(() => setUnmounted(true), FADE_OUT_MS)
-    return () => window.clearTimeout(unmountTimer)
-  }, [awakened])
+    // Pre-unlock TTS audio graph immediately inside the active login gesture
+    void useAvatarStore.getState().prepareAudio().catch(() => {})
+    audio.start()
+
+    bootCinematic.start({
+      onCameraWarmup: () => {
+        // Prevent ProactiveCalloutEngine from double-greeting right after boot_greeting
+        useVisionStore.getState().markBootGreetingHandled()
+        void useVisionStore.getState().requestCamera()
+      },
+      onPrewarmGreeting: () => {
+        const remainingCinematicSec = Math.max(0, BOOT_TOTAL_DURATION - bootCinematic.getElapsed())
+        const holdMs = Math.round((remainingCinematicSec + BRIEF_THINKING_HOLD_SEC) * 1000)
+        void useAvatarStore.getState().triggerProactive('boot_greeting', {
+          localHour: new Date().getHours(),
+          deferPlaybackUntilMs: Date.now() + holdMs,
+        })
+      },
+      onComplete: () => {
+        completedRef.current = true
+        window.removeEventListener('keydown', onKeyDown)
+        window.removeEventListener('dblclick', onDblClick)
+        void useVoiceStore.getState().startMic()
+        scheduleAmbientAfterGreeting()
+        setUnmounted(true)
+      },
+    })
+
+    // Sync sleek letterbox bars directly on DOM refs (zero React re-renders per frame!)
+    let rafId = 0
+    const syncBars = () => {
+      const l = bootCinematic.getCameraPose().letterbox01
+      const scale = Math.max(0, Math.min(1, l))
+      if (topBarRef.current) {
+        topBarRef.current.style.transform = `scaleY(${scale.toFixed(4)})`
+      }
+      if (bottomBarRef.current) {
+        bottomBarRef.current.style.transform = `scaleY(${scale.toFixed(4)})`
+      }
+      if (bootCinematic.isActive()) {
+        rafId = window.requestAnimationFrame(syncBars)
+      }
+    }
+    rafId = window.requestAnimationFrame(syncBars)
+
+    return () => {
+      window.cancelAnimationFrame(rafId)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('dblclick', onDblClick)
+      audio.stop()
+      audioRef.current = null
+      if (ambientTimer !== null) {
+        window.clearTimeout(ambientTimer)
+      }
+      if (greetingUnsub) {
+        greetingUnsub()
+      }
+    }
+  }, [ready])
 
   if (unmounted) return null
 
   return (
-    <button
-      type="button"
-      disabled={!isBootReady}
-      onClick={handleWake}
-      aria-busy={!isBootReady}
-      aria-label={isBootReady ? 'Tocar para despertar a Sera' : 'Cargando AGI-Sera'}
-      className={`fixed inset-0 z-50 flex flex-col items-center justify-center gap-6 bg-black transition-opacity duration-500 focus:outline-none ${
-        awakened
-          ? 'pointer-events-none opacity-0'
-          : isBootReady
-            ? 'cursor-pointer opacity-100'
-            : 'cursor-wait opacity-100'
-      }`}
-    >
-      <div className="relative flex items-center justify-center">
-        <div
-          aria-hidden="true"
-          className={`pointer-events-none absolute h-40 w-40 rounded-full blur-2xl transition-all duration-700 ${
-            isBootReady ? 'bg-[#ff1f4b]/14 scale-110' : 'bg-white/[0.06] scale-100'
-          }`}
-        />
-        {!isBootReady ? (
-          <progress aria-label="Cargando AGI-Sera" className="sera-loading-ring" />
-        ) : (
-          <span
-            aria-hidden="true"
-            className="h-28 w-28 animate-pulse rounded-full border border-white/15 bg-white/[0.02] shadow-[0_0_40px_rgba(255,255,255,0.08)]"
-          />
-        )}
-        <IsotipoMark
-          aria-hidden="true"
-          className={`pointer-events-none absolute h-16 w-auto text-white drop-shadow-[0_0_22px_rgba(255,255,255,0.32)] ${
-            isBootReady ? '' : 'sera-hourglass-loader'
-          }`}
-        />
-      </div>
-
-      <div className="flex flex-col items-center gap-2 text-center">
-        <p className="text-[11px] font-medium tracking-[0.32em] text-white/75 uppercase">
-          {isBootReady ? 'Toca para despertar a Sera' : 'AGI-Sera'}
-        </p>
-        {isBootReady && (
-          <p className="text-[11px] tracking-wide text-white/35">
-            Voz y visión se activan automáticamente
-          </p>
-        )}
-      </div>
-    </button>
+    <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-40">
+      <div
+        ref={topBarRef}
+        style={{ transform: 'scaleY(0)', transformOrigin: 'top center' }}
+        className="fixed inset-x-0 top-0 h-[6.5vh] bg-black"
+      />
+      <div
+        ref={bottomBarRef}
+        style={{ transform: 'scaleY(0)', transformOrigin: 'bottom center' }}
+        className="fixed inset-x-0 bottom-0 h-[6.5vh] bg-black"
+      />
+    </div>
   )
 }

@@ -5,6 +5,7 @@ import { Canvas, useFrame } from '@react-three/fiber'
 import { Bloom, EffectComposer } from '@react-three/postprocessing'
 import { useGameStore } from '../../../game/infrastructure/state/useGameStore'
 import { useMusicStore } from '../../../music/infrastructure/state/useMusicStore'
+import { bootCinematic } from '../../../particles/infrastructure/BootCinematicEngine'
 import { consumeGestureCameraDelta } from '../../../vision/infrastructure/state/gestureBridge'
 import { useAvatarStore } from '../state/useAvatarStore'
 import { SynapticSwarmPoints } from './SynapticSwarmPoints'
@@ -29,6 +30,7 @@ function HandGestureCameraRig({
 }) {
   const userInteractedUntilRef = useRef(0)
   const prevSwayRef = useRef({ az: 0, pol: 0, dolly: 0 })
+  const wasBootActiveRef = useRef(false)
 
   useEffect(() => {
     const controls = controlsRef.current
@@ -61,6 +63,18 @@ function HandGestureCameraRig({
   useFrame((state) => {
     const controls = controlsRef.current
     if (!controls || gameActive) return
+
+    if (bootCinematic.isActive()) {
+      wasBootActiveRef.current = true
+      const pose = bootCinematic.getCameraPose()
+      void controls.setLookAt(pose.x, pose.y, pose.z, 0, 0, 0, false)
+      return
+    }
+    if (wasBootActiveRef.current) {
+      wasBootActiveRef.current = false
+      const [ix, iy, iz] = CAMERA_LIMITS.initialPosition
+      void controls.setLookAt(ix, iy, iz, 0, 0, 0, true)
+    }
 
     const { azimuth, polar, dolly } = consumeGestureCameraDelta()
     if (azimuth !== 0 || polar !== 0) {

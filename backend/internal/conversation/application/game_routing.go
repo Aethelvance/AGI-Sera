@@ -297,7 +297,7 @@ func resolveGameRouting(
 			Verdict:          domain.GameRouteVerdict{Source: "deterministic:proactive", IsGameRelated: 1.0},
 		}
 	}
-	if trigger == "voice_imitation_ready" || trigger == "voice_imitation_failed" || trigger == "lyrics_ready" {
+	if trigger == "boot_greeting" || trigger == "voice_imitation_ready" || trigger == "voice_imitation_failed" || trigger == "lyrics_ready" {
 		return GameRoutingDecision{
 			Verdict: domain.GameRouteVerdict{Source: "deterministic:" + trigger},
 		}

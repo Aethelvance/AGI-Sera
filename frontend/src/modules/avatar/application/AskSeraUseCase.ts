@@ -1,5 +1,6 @@
 import type { AudioStreamListener, AudioStreamPort, AudioStreamSnapshot } from '../domain/AudioStreamPort'
 import type {
+  AudioChunkMeta,
   ClientActionEvent,
   ConversationMessage,
   ConversationPort,
@@ -49,38 +50,126 @@ export class AskSeraUseCase {
     this.audioStream.stop()
 
     let receivedFirstAudio = false
+    const deferUntil = extras?.deferPlaybackUntilMs ?? 0
+    let holdingPlayback = deferUntil > Date.now()
+    const deferredChunks: Array<{ meta: AudioChunkMeta; wavBytes: ArrayBuffer }> = []
+    let deferredPreview: string | null = null
+    let deferredDone: { fullText: string; mood?: SessionMoodSnapshot } | null = null
+    let releaseTimer: number | null = null
+    let resolveHold: (() => void) | null = null
 
-    await this.conversation.ask(
-      prompt,
-      history,
-      {
-        onThinking: () => callbacks.onThinking(),
-        onAction: (action) => callbacks.onAction?.(action),
-        onSentence: (_index, text) => {
-          if (!receivedFirstAudio) {
-            callbacks.onSentencePreview(text)
-          }
-        },
-        onAudio: (meta, wavBytes) => {
+    const releaseDeferred = () => {
+      if (!holdingPlayback) return
+      holdingPlayback = false
+      if (releaseTimer !== null) {
+        window.clearTimeout(releaseTimer)
+        releaseTimer = null
+      }
+      if (!signal?.aborted) {
+        if (deferredPreview !== null && !receivedFirstAudio) {
+          callbacks.onSentencePreview(deferredPreview)
+        }
+        for (const item of deferredChunks) {
           receivedFirstAudio = true
-          this.audioStream.enqueueWav(wavBytes, {
-            sentenceText: meta.text,
-            index: meta.index,
-            isSentenceStart: meta.isSentenceStart,
-            isSentenceEnd: meta.isSentenceEnd,
+          this.audioStream.enqueueWav(item.wavBytes, {
+            sentenceText: item.meta.text,
+            index: item.meta.index,
+            isSentenceStart: item.meta.isSentenceStart,
+            isSentenceEnd: item.meta.isSentenceEnd,
             sentenceGapMs: gapMs,
           })
+        }
+        if (deferredDone) {
+          callbacks.onComplete(deferredDone.fullText, deferredDone.mood)
+        }
+      }
+      deferredChunks.length = 0
+      deferredPreview = null
+      deferredDone = null
+      resolveHold?.()
+      resolveHold = null
+    }
+
+    const holdPromise = holdingPlayback
+      ? new Promise<void>((resolve) => {
+          resolveHold = resolve
+          const delayMs = Math.max(0, deferUntil - Date.now())
+          releaseTimer = window.setTimeout(releaseDeferred, delayMs)
+          signal?.addEventListener('abort', releaseDeferred, { once: true })
+        })
+      : Promise.resolve()
+
+    try {
+      await this.conversation.ask(
+        prompt,
+        history,
+        {
+          onThinking: () => callbacks.onThinking(),
+          onAction: (action) => callbacks.onAction?.(action),
+          onSentence: (_index, text) => {
+            if (holdingPlayback) {
+              if (deferredPreview === null) {
+                deferredPreview = text
+              }
+              return
+            }
+            if (!receivedFirstAudio) {
+              callbacks.onSentencePreview(text)
+            }
+          },
+          onAudio: (meta, wavBytes) => {
+            if (holdingPlayback) {
+              deferredChunks.push({ meta, wavBytes })
+              return
+            }
+            receivedFirstAudio = true
+            this.audioStream.enqueueWav(wavBytes, {
+              sentenceText: meta.text,
+              index: meta.index,
+              isSentenceStart: meta.isSentenceStart,
+              isSentenceEnd: meta.isSentenceEnd,
+              sentenceGapMs: gapMs,
+            })
+          },
+          onDone: (fullText, mood) => {
+            if (holdingPlayback) {
+              deferredDone = { fullText, mood }
+              return
+            }
+            callbacks.onComplete(fullText, mood)
+          },
+          onError: (message) => {
+            holdingPlayback = false
+            if (releaseTimer !== null) {
+              window.clearTimeout(releaseTimer)
+              releaseTimer = null
+            }
+            resolveHold?.()
+            resolveHold = null
+            callbacks.onError(message)
+          },
         },
-        onDone: (fullText, mood) => callbacks.onComplete(fullText, mood),
-        onError: (message) => callbacks.onError(message),
-      },
-      signal,
-      proactiveTrigger,
-      gameResult,
-      gameState,
-      knownPlayerName,
-      extras,
-    )
+        signal,
+        proactiveTrigger,
+        gameResult,
+        gameState,
+        knownPlayerName,
+        extras,
+      )
+      if (holdingPlayback) {
+        await holdPromise
+      }
+    } finally {
+      if (releaseTimer !== null) {
+        window.clearTimeout(releaseTimer)
+        releaseTimer = null
+      }
+      signal?.removeEventListener('abort', releaseDeferred)
+    }
+  }
+
+  async prepareAudio(): Promise<void> {
+    await this.audioStream.prepare()
   }
 
   stop(): void {
