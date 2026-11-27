@@ -6,6 +6,7 @@ import { SeraChatBar } from './modules/avatar/infrastructure/ui/SeraChatBar'
 import { SwarmDevControls } from './modules/avatar/infrastructure/ui/SwarmDevControls'
 import { SwarmGameHud } from './modules/game/infrastructure/ui/SwarmGameHud'
 import { MusicPresenceHud } from './modules/music/infrastructure/ui/MusicPresenceHud'
+import { useScreenWakeLock } from './modules/pwa/infrastructure/browser/useScreenWakeLock'
 import { IsotipoMark } from './modules/pwa/infrastructure/ui/IsotipoMark'
 import { SeraWakeOverlay } from './modules/pwa/infrastructure/ui/SeraWakeOverlay'
 import { VisionStreamerOverlay } from './modules/vision/infrastructure/ui/VisionStreamerOverlay'
@@ -14,6 +15,8 @@ export function App() {
   const [canvasReady, setCanvasReady] = useState(false)
   const authStatus = useAuthStore((s) => s.status)
   const checkSession = useAuthStore((s) => s.checkSession)
+
+  useScreenWakeLock(authStatus === 'authenticated')
 
   useEffect(() => {
     void checkSession()
