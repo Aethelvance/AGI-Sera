@@ -1,9 +1,44 @@
 export type ActiveGestureMode = 'none' | 'orbit' | 'zoom_v' | 'dual_pinch'
 
+export type HandPoseLabel =
+  | 'pinch'
+  | 'fist'
+  | 'victory_v'
+  | 'rock_horns'
+  | 'open_palm_up'
+  | 'open_palm'
+  | 'neutral'
+
 export interface HandLandmarkPoint {
   readonly x: number
   readonly y: number
   readonly z: number
+}
+
+export interface TrackedHandVisual {
+  readonly pose: HandPoseLabel
+  readonly anchorX: number
+  readonly anchorY: number
+  readonly palmX: number
+  readonly palmY: number
+  readonly landmarks: readonly HandLandmarkPoint[]
+}
+
+/**
+ * Exact normalized camera bounds used by the 3D particle mini-games and exit gestures:
+ * - Space Shooter & Tank 1990 clamp normalized X/Y into [0.08..0.92]
+ * - Neon Pong clamps normalized Y into [0.10..0.90]
+ * - Two-palms-up exit requires raised open palms with middle fingertip above y=0.68
+ */
+export const GAME_TRACKING_BOUNDS = {
+  arcadeBox: { xMin: 0.08, xMax: 0.92, yMin: 0.08, yMax: 0.92 },
+  pongY: { yMin: 0.1, yMax: 0.9 },
+  twoPalmsExitMaxTipY: 0.68,
+} as const
+
+export function isInsideArcadeBounds(x: number, y: number): boolean {
+  const b = GAME_TRACKING_BOUNDS.arcadeBox
+  return x >= b.xMin && x <= b.xMax && y >= b.yMin && y <= b.yMax
 }
 
 export interface PinchAnchor {
@@ -215,6 +250,36 @@ function classifySingleHand(
     palmX,
     palmY,
   }
+}
+
+/**
+ * Classifies mirrored 21-point hand landmark sets into pure visual telemetry snapshots
+ * for real-time HUD overlays without duplicating gesture geometry rules in UI components.
+ */
+export function classifyHandVisuals(
+  hands: readonly (readonly HandLandmarkPoint[])[],
+): readonly TrackedHandVisual[] {
+  const out: TrackedHandVisual[] = []
+  for (const lms of hands) {
+    const c = classifySingleHand(lms, false, false, false)
+    if (!c) continue
+    let pose: HandPoseLabel = 'neutral'
+    if (c.isPinching) pose = 'pinch'
+    else if (c.isFist) pose = 'fist'
+    else if (c.isRockHorns) pose = 'rock_horns'
+    else if (c.isVictoryV) pose = 'victory_v'
+    else if (c.isOpenPalmUp) pose = 'open_palm_up'
+    else if (c.isOpenPalm) pose = 'open_palm'
+    out.push({
+      pose,
+      anchorX: c.anchorX,
+      anchorY: c.anchorY,
+      palmX: c.palmX,
+      palmY: c.palmY,
+      landmarks: lms,
+    })
+  }
+  return out
 }
 
 /**

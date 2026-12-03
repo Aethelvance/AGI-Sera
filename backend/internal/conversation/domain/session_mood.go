@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // VocalProsody captures real-time acoustic speech cues extracted on CPU in the STT worker.
@@ -130,6 +131,8 @@ type SessionMoodSnapshot struct {
 	DifficultyBoost float64       `json:"difficultyBoost"` // [0..1] drives reactive game AI sharpness
 	DominantTone    string        `json:"dominantTone"`
 	Memories        []string      `json:"memories,omitempty"`
+	RecentOpeners   []string      `json:"recentOpeners,omitempty"`
+	CooldownMarkers []string      `json:"cooldownMarkers,omitempty"`
 	UserEmotion     *EmotionalCue `json:"userEmotion,omitempty"`
 }
 
@@ -137,41 +140,50 @@ type SessionMoodSnapshot struct {
 // without exposing raw telemetry floats or confidence percentages that nudge robotic phrasing.
 func (s SessionMoodSnapshot) FormatPromptBlock() string {
 	var b strings.Builder
-	b.WriteString("[Tu ánimo actual en esta sesión]\n")
-	fmt.Fprintf(&b, "- Cómo te sientes ahora: %s.\n", s.DominantTone)
+	b.WriteString("[Ánimo ahora]\n")
+	fmt.Fprintf(&b, "- Tono: %s.\n", s.DominantTone)
 
 	var nuances []string
 	if s.Pique >= 0.55 {
-		nuances = append(nuances, "con pique competitivo alto")
+		nuances = append(nuances, "con ganas de revancha")
 	} else if s.Pique >= 0.35 {
-		nuances = append(nuances, "algo picona")
+		nuances = append(nuances, "algo competitiva")
 	}
-	if s.Cercania >= 0.60 {
-		nuances = append(nuances, "con confianza y complicidad")
+	if s.Cercania >= 0.65 {
+		nuances = append(nuances, "con mucha confianza relajada")
+	} else if s.Cercania >= 0.50 {
+		nuances = append(nuances, "con confianza tranquila")
 	}
 	if s.Curiosidad >= 0.72 {
 		nuances = append(nuances, "muy curiosa")
 	}
 	if s.Aburrimiento >= 0.45 {
-		nuances = append(nuances, "inquieta por el silencio y con ganas de mover el ambiente")
+		nuances = append(nuances, "aburrida del silencio")
 	}
 	if len(nuances) > 0 {
-		fmt.Fprintf(&b, "- Matices vivos: %s.\n", strings.Join(nuances, ", "))
+		fmt.Fprintf(&b, "- Matices: %s.\n", strings.Join(nuances, ", "))
 	}
 	if s.DifficultyBoost >= 0.25 {
-		b.WriteString("- Actitud competitiva activa: estás picada y en la próxima partida le vas a subir la exigencia.\n")
+		b.WriteString("- Revancha activa: en la próxima partida le vas a subir la exigencia.\n")
 	}
 	if len(s.Memories) > 0 {
-		fmt.Fprintf(&b, "- Recuerdos recientes de este rato juntos: %s.\n", strings.Join(s.Memories, " | "))
+		fmt.Fprintf(&b, "- Recuerdos de esta sesión: %s.\n", strings.Join(s.Memories, " | "))
 	}
 	if s.UserEmotion != nil && s.UserEmotion.Confidence >= 0.65 {
-		fmt.Fprintf(&b, "- Cómo percibes a la persona ahora mismo: %s.\n", s.UserEmotion.Label)
+		fmt.Fprintf(&b, "- Cómo ves a la persona: %s.\n", s.UserEmotion.Label)
 	}
-	b.WriteString("- Deja que esto coloree tu tono con naturalidad, sin mencionarlo de forma explícita ni decir nunca 'detecto tu emoción'.")
+	if len(s.RecentOpeners) > 0 {
+		fmt.Fprintf(&b, "- No empieces igual que tus últimos turnos: %s.\n", strings.Join(s.RecentOpeners, " | "))
+	}
+	if len(s.CooldownMarkers) > 0 {
+		fmt.Fprintf(&b, "- Expresiones en enfriamiento (no las repitas ahora): %s.\n", strings.Join(s.CooldownMarkers, ", "))
+	}
+	b.WriteString("- Úsalo solo como guía interna; nunca lo menciones ni digas 'detecto tu emoción'.")
 	return b.String()
 }
 
-// SessionMoodEngine maintains Sera's 5 homeostatic emotional axes and recent session milestones.
+// SessionMoodEngine maintains Sera's 5 homeostatic emotional axes, recent session milestones,
+// and anti-repetition tracking for recent openings and distinctive colloquial markers.
 type SessionMoodEngine struct {
 	mu                sync.Mutex
 	pique             float64
@@ -180,6 +192,10 @@ type SessionMoodEngine struct {
 	aburrimiento      float64
 	cercania          float64
 	memories          []string
+	turnCounter       int
+	recentOpeners     []string
+	markerLastTurn    map[string]int
+	markers           []MarkerRule
 	lastEmotion       *EmotionalCue
 	lastEmotionAt     time.Time
 	lastTickAt        time.Time
@@ -192,6 +208,8 @@ const (
 	baseCuriosidad   = 0.55
 	baseAburrimiento = 0.15
 	baseCercania     = 0.35
+
+	maxRecentOpeners = 6
 
 	tauPiqueSec        = 420.0  // 7 min
 	tauHumorSec        = 480.0  // 8 min
@@ -210,6 +228,8 @@ func NewSessionMoodEngine(now time.Time) *SessionMoodEngine {
 		curiosidad:        baseCuriosidad,
 		aburrimiento:      baseAburrimiento,
 		cercania:          baseCercania,
+		markerLastTurn:    make(map[string]int),
+		markers:           DefaultPersonaProfile().DistinctiveMarkers(),
 		lastTickAt:        now,
 		lastInteractionAt: now,
 	}
@@ -404,7 +424,53 @@ func (e *SessionMoodEngine) Snapshot(now time.Time) SessionMoodSnapshot {
 	return e.snapshotLocked()
 }
 
-// Reset clears short-term session memories and restores baseline homeostatic mood for a fresh visitor/boot.
+// RecordAssistantTurn updates the anti-repetition memory after Sera finishes a spoken turn,
+// tracking recent openings (ring buffer of 6) and distinctive colloquial marker cooldowns.
+func (e *SessionMoodEngine) RecordAssistantTurn(now time.Time, replyText string) SessionMoodSnapshot {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.decayLocked(now)
+
+	clean := strings.TrimSpace(replyText)
+	if clean == "" {
+		return e.snapshotLocked()
+	}
+
+	e.turnCounter++
+	if opener := extractNormalizedOpener(clean); opener != "" {
+		filtered := make([]string, 0, len(e.recentOpeners)+1)
+		for _, prev := range e.recentOpeners {
+			if prev != opener {
+				filtered = append(filtered, prev)
+			}
+		}
+		filtered = append(filtered, opener)
+		if len(filtered) > maxRecentOpeners {
+			filtered = filtered[len(filtered)-maxRecentOpeners:]
+		}
+		e.recentOpeners = filtered
+	}
+
+	if e.markerLastTurn == nil {
+		e.markerLastTurn = make(map[string]int)
+	}
+	lowerReply := strings.ToLower(clean)
+	for _, rule := range e.markers {
+		for _, pat := range rule.Patterns {
+			if containsWholePhrase(lowerReply, strings.ToLower(pat)) {
+				e.markerLastTurn[rule.Key] = e.turnCounter
+				break
+			}
+		}
+	}
+
+	return e.snapshotLocked()
+}
+
+// Reset clears short-term session memories, anti-repetition tracking, and restores baseline mood for a fresh visitor/boot.
 func (e *SessionMoodEngine) Reset(now time.Time) SessionMoodSnapshot {
 	if now.IsZero() {
 		now = time.Now()
@@ -417,6 +483,9 @@ func (e *SessionMoodEngine) Reset(now time.Time) SessionMoodSnapshot {
 	e.aburrimiento = baseAburrimiento
 	e.cercania = baseCercania
 	e.memories = nil
+	e.turnCounter = 0
+	e.recentOpeners = nil
+	e.markerLastTurn = make(map[string]int)
 	e.lastEmotion = nil
 	e.lastEmotionAt = time.Time{}
 	e.lastTickAt = now
@@ -429,6 +498,22 @@ func (e *SessionMoodEngine) snapshotLocked() SessionMoodSnapshot {
 	tone := resolveDominantTone(e.pique, e.humor, e.curiosidad, e.aburrimiento, e.cercania)
 	mems := make([]string, len(e.memories))
 	copy(mems, e.memories)
+
+	var openers []string
+	if len(e.recentOpeners) > 0 {
+		openers = make([]string, len(e.recentOpeners))
+		copy(openers, e.recentOpeners)
+	}
+
+	var cooldowns []string
+	if len(e.markerLastTurn) > 0 {
+		for _, rule := range e.markers {
+			if lastTurn, ok := e.markerLastTurn[rule.Key]; ok && (e.turnCounter-lastTurn) < rule.CooldownTurn {
+				cooldowns = append(cooldowns, rule.Display)
+			}
+		}
+	}
+
 	var emoCopy *EmotionalCue
 	if e.lastEmotion != nil {
 		cp := *e.lastEmotion
@@ -443,27 +528,108 @@ func (e *SessionMoodEngine) snapshotLocked() SessionMoodSnapshot {
 		DifficultyBoost: round2(diffBoost),
 		DominantTone:    tone,
 		Memories:        mems,
+		RecentOpeners:   openers,
+		CooldownMarkers: cooldowns,
 		UserEmotion:     emoCopy,
 	}
 }
 
 func resolveDominantTone(pique, humor, curiosidad, aburrimiento, cercania float64) string {
 	if pique >= 0.62 {
-		return "picada y competitiva"
+		return "competitiva y burlona tranquila"
 	}
 	if aburrimiento >= 0.55 {
-		return "inquieta buscando acción"
+		return "aburrida del silencio, con ganas de hacer algo"
 	}
 	if cercania >= 0.65 && humor >= 0.65 {
-		return "cómplice y juguetona"
+		return "relajada y con humor seco"
 	}
 	if curiosidad >= 0.72 {
-		return "curiosa y observadora"
+		return "curiosa y directa"
 	}
 	if humor < 0.45 {
-		return "sarcástica y exigente"
+		return "seca e irónica"
 	}
-	return "ágil y coqueta"
+	return "tranquila y con confianza"
+}
+
+func extractNormalizedOpener(text string) string {
+	rawFields := strings.Fields(text)
+	words := make([]string, 0, 3)
+	for _, f := range rawFields {
+		cleaned := strings.TrimFunc(f, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+		if cleaned == "" {
+			continue
+		}
+		words = append(words, strings.ToLower(cleaned))
+		if len(words) == 3 {
+			break
+		}
+	}
+	if len(words) == 0 {
+		return ""
+	}
+	if len(words) == 1 {
+		return words[0]
+	}
+	// Keep 3 words when the first two are ultra-short filler pairs (e.g. "ah sí pero", "no sé si"),
+	// otherwise keep the first 2 words as the opening signature.
+	if len(words) == 3 && len([]rune(words[0])) <= 3 && len([]rune(words[1])) <= 3 {
+		return strings.Join(words, " ")
+	}
+	return words[0] + " " + words[1]
+}
+
+// containsWholePhrase matches phrase on unicode word boundaries so short markers like "ala"
+// never trigger falsely inside words like "palabra" or "salada".
+func containsWholePhrase(textLower, phraseLower string) bool {
+	if phraseLower == "" || textLower == "" {
+		return false
+	}
+	searchFrom := 0
+	for {
+		idx := strings.Index(textLower[searchFrom:], phraseLower)
+		if idx < 0 {
+			return false
+		}
+		absStart := searchFrom + idx
+		absEnd := absStart + len(phraseLower)
+
+		leftOK := true
+		if absStart > 0 {
+			prevRune := lastRune(textLower[:absStart])
+			leftOK = !unicode.IsLetter(prevRune) && !unicode.IsDigit(prevRune)
+		}
+		rightOK := true
+		if absEnd < len(textLower) {
+			nextRune := firstRune(textLower[absEnd:])
+			rightOK = !unicode.IsLetter(nextRune) && !unicode.IsDigit(nextRune)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		searchFrom = absStart + 1
+		if searchFrom >= len(textLower) {
+			return false
+		}
+	}
+}
+
+func firstRune(s string) rune {
+	for _, r := range s {
+		return r
+	}
+	return 0
+}
+
+func lastRune(s string) rune {
+	var last rune
+	for _, r := range s {
+		last = r
+	}
+	return last
 }
 
 func approachHomeostasis(cur, base, dtSec, tauSec float64) float64 {

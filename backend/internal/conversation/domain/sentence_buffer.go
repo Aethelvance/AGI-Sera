@@ -6,6 +6,7 @@ import (
 )
 
 const (
+	minStrongStopRunes         = 16
 	firstClauseSoftCutMinRunes = 45
 	laterSoftCutMinRunes       = 75
 	hardSpaceFallbackRunes     = 125
@@ -82,7 +83,7 @@ func findSentenceBoundary(s string, isFirstClause bool) int {
 			return nextPos
 		}
 
-		isStrongStop := r == '.' || r == '!' || r == '?' || r == '…'
+		isStrongStop := i >= minStrongStopRunes && (r == '.' || r == '!' || r == '?' || r == '…')
 
 		// For the opening clause only, allow a clean cut at comma/semicolon/colon once
 		// at least 45 runes have accumulated (a complete phrase), minimizing TTFA without
@@ -98,6 +99,12 @@ func findSentenceBoundary(s string, isFirstClause bool) int {
 		if isStrongStop || isEarlyClauseStop || isLaterSoftStop {
 			// Avoid cutting inside decimal numbers like "3.14"
 			if r == '.' && i > 0 && i+1 < n && unicode.IsDigit(runes[i-1]) && unicode.IsDigit(runes[i+1]) {
+				bytePos = nextPos
+				continue
+			}
+
+			// Keep mid-sentence spoken hesitation fillers ("eh... eh...", "he… he…") intact in one TTS chunk
+			if (r == '.' || r == '…') && isHesitationEllipsis(runes, i) {
 				bytePos = nextPos
 				continue
 			}
@@ -132,7 +139,38 @@ func findSentenceBoundary(s string, isFirstClause bool) int {
 	return -1
 }
 
-// sanitizeForSpeech strips markdown formatting markers so TTS never reads raw symbols aloud.
+// isHesitationEllipsis reports whether runes[dotIdx] begins an ellipsis directly after
+// a spoken hesitation token ("eh" or "he"), so mid-sentence disfluencies like
+// "La verdad es que, eh... eh... no me acuerdo." are never split across TTS chunks.
+func isHesitationEllipsis(runes []rune, dotIdx int) bool {
+	if dotIdx <= 0 {
+		return false
+	}
+	if runes[dotIdx] == '.' {
+		hasAdjacentDot := (dotIdx+1 < len(runes) && runes[dotIdx+1] == '.') ||
+			(dotIdx > 0 && runes[dotIdx-1] == '.')
+		if !hasAdjacentDot {
+			return false
+		}
+	} else if runes[dotIdx] != '…' {
+		return false
+	}
+
+	// Find the start of the word directly preceding the ellipsis.
+	end := dotIdx
+	for end > 0 && runes[end-1] == '.' {
+		end--
+	}
+	start := end
+	for start > 0 && unicode.IsLetter(runes[start-1]) {
+		start--
+	}
+	word := strings.ToLower(string(runes[start:end]))
+	return word == "eh" || word == "he" || word == "este" || word == "ver" || word == "espera"
+}
+
+// sanitizeForSpeech strips markdown formatting markers and converts essay-style
+// punctuation (semicolons and non-numeric colons) into natural spoken pauses.
 func sanitizeForSpeech(raw string) string {
 	replacer := strings.NewReplacer(
 		"**", "",
@@ -146,10 +184,47 @@ func sanitizeForSpeech(raw string) string {
 	cleaned := replacer.Replace(raw)
 	fields := strings.Fields(cleaned)
 	joined := strings.Join(fields, " ")
+	joined = normalizeSpokenPunctuation(joined)
 	for _, r := range joined {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			return joined
 		}
 	}
 	return ""
+}
+
+// normalizeSpokenPunctuation replaces essay punctuation (';' and non-numeric ':')
+// with natural spoken ',' or '.' while preserving clock times and ratios like "14:30".
+func normalizeSpokenPunctuation(s string) string {
+	if !strings.ContainsAny(s, ";:") {
+		return s
+	}
+	runes := []rune(s)
+	out := make([]rune, 0, len(runes))
+	for i, r := range runes {
+		switch r {
+		case ';':
+			out = append(out, ',')
+		case ':':
+			prevDigit := i > 0 && unicode.IsDigit(runes[i-1])
+			nextDigit := i+1 < len(runes) && unicode.IsDigit(runes[i+1])
+			if prevDigit && nextDigit {
+				out = append(out, r)
+				continue
+			}
+			// Look ahead past spaces: use '.' before uppercase or end-of-clause, ',' before lowercase.
+			j := i + 1
+			for j < len(runes) && unicode.IsSpace(runes[j]) {
+				j++
+			}
+			if j >= len(runes) || unicode.IsUpper(runes[j]) {
+				out = append(out, '.')
+			} else {
+				out = append(out, ',')
+			}
+		default:
+			out = append(out, r)
+		}
+	}
+	return string(out)
 }

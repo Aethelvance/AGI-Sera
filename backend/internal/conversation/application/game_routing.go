@@ -9,9 +9,10 @@ import (
 	"agi-sera/backend/internal/conversation/domain"
 )
 
-// GameRoutingDecision is the code-owned policy output controlling what game prompt
-// instructions and tools Sera sees on a given turn.
+// GameRoutingDecision is the code-owned policy output controlling what auxiliary prompt
+// contexts (tech, game, music, voice imitation) and tools Sera sees on a given turn.
 type GameRoutingDecision struct {
+	InjectTechPrompt         bool
 	InjectGamePrompt         bool
 	InjectMusicPrompt        bool
 	VoiceImitationPrompt     string
@@ -124,12 +125,12 @@ func resolveVoiceImitationRouting(
 		if !keepImitation && (explicitReset || confirmedResetAfterAsk || jevWantsReset) {
 			allowReset = true
 			blocks = append(blocks, fmt.Sprintf(
-				"Voz imitada activa (%s): pidieron que vuelvas a tu voz normal. Llama inmediatamente a reset_voice() y responde ya con tu propia voz natural.",
+				"[Voz imitada: %s] Pidieron volver a tu voz normal. Llama a reset_voice() y responde simple ya con tu voz.",
 				activeName,
 			))
 		} else {
 			blocks = append(blocks, fmt.Sprintf(
-				"Voz imitada activa: ahora mismo estás hablando con la voz de %s. Sigue charlando y cumpliendo lo que pidan con esa voz y tu misma picardía (NO cambies de voz).",
+				"[Voz imitada activa: %s] Sigues hablando con su voz y tu tono relajado de siempre (no cambies de voz).",
 				activeName,
 			))
 		}
@@ -141,11 +142,11 @@ func resolveVoiceImitationRouting(
 		if hasName {
 			allowStart = true
 			blocks = append(blocks,
-				"Imitación de voz en vivo (7 segundos): ya te dieron el nombre real de la persona. Llama inmediatamente a start_voice_imitation(name) usando ese nombre exacto (nunca lo inventes) y dile con chispa en 1 o 2 frases cortas que apenas empiece la cuenta regresiva en tus partículas hable seguido durante siete segundos para atrapar su voz.",
+				"[Imitación de voz] Ya te dieron el nombre real. Llama a start_voice_imitation(name) y dile simple en 1 frase corta que hable seguido siete segundos cuando salga la cuenta regresiva.",
 			)
 		} else {
 			blocks = append(blocks,
-				"Imitación de voz en vivo (7 segundos): SÍ puedes imitar su voz en vivo, solo te falta saber cómo se llama o qué nombre le ponemos antes de arrancar los siete segundos. Pregúntaselo con chispa y naturalidad (nunca digas que no puedes imitarla ni que la cuenta regresiva ya empezó).",
+				"[Imitación de voz] Sí puedes imitar su voz, solo falta saber su nombre antes de empezar los siete segundos. Pregúntaselo simple y directo.",
 			)
 		}
 	}
@@ -206,6 +207,9 @@ func FallbackGameIntentVerdict(input domain.GameRouteInput, reason string) domai
 	}
 	if containsAnyPhrase(normUser, fallbackCameraPhrases) {
 		v.WantsCameraControl = 0.92
+	}
+	if domain.NeedsTechKnowledge(input.UserMessage) {
+		v.AsksTechKnowledge = 0.92
 	}
 
 	if input.GameCurrentlyActive {
@@ -320,6 +324,7 @@ func resolveGameRouting(
 	// Code owns all gating thresholds and safety vetoes:
 	allowMusic := verdict.WantsMusicControl >= 0.56
 	allowCamera := verdict.WantsCameraControl >= 0.58
+	injectTech := verdict.AsksTechKnowledge >= 0.55
 	voicePrompt, wantsVoiceImitation, allowVoiceStart, allowVoiceReset := resolveVoiceImitationRouting(
 		input.UserMessage,
 		input.LastAssistantMessage,
@@ -330,9 +335,10 @@ func resolveGameRouting(
 
 	if input.GameCurrentlyActive {
 		allowStop := verdict.WantsToStopGame >= 0.86 || (verdict.WantsToStopGame >= 0.65 && ExplicitStopGameIntent(input.UserMessage))
-		log.Printf("[game-router] active_game=%s source=%s latency=%dms stop=%.2f music=%.2f cam=%.2f vReset=%.2f allowStop=%v allowMusic=%v allowCam=%v allowVReset=%v",
-			input.ActiveGameID, verdict.Source, verdict.LatencyMs, verdict.WantsToStopGame, verdict.WantsMusicControl, verdict.WantsCameraControl, verdict.WantsVoiceReset, allowStop, allowMusic, allowCamera, allowVoiceReset)
+		log.Printf("[game-router] active_game=%s source=%s latency=%dms stop=%.2f music=%.2f cam=%.2f tech=%.2f vReset=%.2f allowStop=%v allowMusic=%v allowCam=%v injectTech=%v allowVReset=%v",
+			input.ActiveGameID, verdict.Source, verdict.LatencyMs, verdict.WantsToStopGame, verdict.WantsMusicControl, verdict.WantsCameraControl, verdict.AsksTechKnowledge, verdict.WantsVoiceReset, allowStop, allowMusic, allowCamera, injectTech, allowVoiceReset)
 		return GameRoutingDecision{
+			InjectTechPrompt:     injectTech,
 			InjectGamePrompt:     true,
 			InjectMusicPrompt:    allowMusic,
 			VoiceImitationPrompt: voicePrompt,
@@ -364,13 +370,14 @@ func resolveGameRouting(
 	allowLeaderboard := verdict.WantsToCheckLeaderboard >= 0.42 || (explicitLeaderboard && !wantsVoiceImitation)
 	injectPrompt := !wantsVoiceImitation && (allowStart || allowLeaderboard || verdict.IsGameRelated >= 0.55 || (!declined && verdict.WantsToStartGame >= 0.55))
 
-	log.Printf("[game-router] idle source=%s latency=%dms related=%.2f start=%.2f game=%.2f name=%.2f lb=%.2f music=%.2f cam=%.2f vImit=%.2f vName=%.2f vReset=%.2f inject=%v allowStart=%v allowLb=%v allowMusic=%v allowCam=%v allowVStart=%v allowVReset=%v",
+	log.Printf("[game-router] idle source=%s latency=%dms related=%.2f start=%.2f game=%.2f name=%.2f lb=%.2f music=%.2f cam=%.2f tech=%.2f vImit=%.2f vName=%.2f vReset=%.2f inject=%v injectTech=%v allowStart=%v allowLb=%v allowMusic=%v allowCam=%v allowVStart=%v allowVReset=%v",
 		verdict.Source, verdict.LatencyMs, verdict.IsGameRelated, verdict.WantsToStartGame,
 		verdict.HasChosenGame, verdict.HasProvidedPlayerName, verdict.WantsToCheckLeaderboard, verdict.WantsMusicControl, verdict.WantsCameraControl,
-		verdict.WantsVoiceImitation, verdict.HasImitationName, verdict.WantsVoiceReset,
-		injectPrompt, allowStart, allowLeaderboard, allowMusic, allowCamera, allowVoiceStart, allowVoiceReset)
+		verdict.AsksTechKnowledge, verdict.WantsVoiceImitation, verdict.HasImitationName, verdict.WantsVoiceReset,
+		injectPrompt, injectTech, allowStart, allowLeaderboard, allowMusic, allowCamera, allowVoiceStart, allowVoiceReset)
 
 	return GameRoutingDecision{
+		InjectTechPrompt:         injectTech,
 		InjectGamePrompt:         injectPrompt,
 		InjectMusicPrompt:        allowMusic,
 		VoiceImitationPrompt:     voicePrompt,

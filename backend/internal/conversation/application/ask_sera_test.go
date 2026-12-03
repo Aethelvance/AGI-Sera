@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"agi-sera/backend/internal/conversation/domain"
@@ -23,6 +24,7 @@ func (f fakeLLM) StreamReply(
 	_ domain.VisualAwareness,
 	_ domain.SessionMoodSnapshot,
 	gameState domain.LiveGameState,
+	_ bool,
 	includeGamePrompt bool,
 	_ bool,
 	_ string,
@@ -394,5 +396,96 @@ func TestVoiceImitationRoutingAndImmediateResetVoice(t *testing.T) {
 	}
 	if len(audioVoiceIDs) == 0 || audioVoiceIDs[0] != "hutao_jp_warm" {
 		t.Fatalf("expected immediate fallback to hutao_jp_warm on reset_voice turn, got %v", audioVoiceIDs)
+	}
+}
+
+func TestAskSeraRecordsAssistantTurnAndUnifiesProactiveDirectives(t *testing.T) {
+	uc := NewAskSeraUseCase(
+		fakeLLM{tokens: []string{"Ojo, ", "eso suena ", "bastante chévere."}},
+		fakeTTS{},
+		domain.SpeechOptions{Voice: "voz2_enhanced_v2", Lang: "es", Speed: 1.0},
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+
+	var doneMood *domain.SessionMoodSnapshot
+	err := uc.Execute(context.Background(), AskSeraInput{Prompt: "Mira esta idea"}, func(ev domain.StreamEvent) error {
+		if ev.Type == domain.EventDone {
+			doneMood = ev.Mood
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if doneMood == nil || len(doneMood.RecentOpeners) != 1 || doneMood.RecentOpeners[0] != "ojo eso suena" {
+		t.Fatalf("expected recorded assistant opener in done mood, got %+v", doneMood)
+	}
+	if len(doneMood.CooldownMarkers) < 2 {
+		t.Fatalf("expected cooldown markers for 'ojo' and 'chévere', got %v", doneMood.CooldownMarkers)
+	}
+
+	// Ensure all proactive directives are aligned with the natural persona (zero legacy theatrical wording)
+	hour := 14
+	directives := []string{
+		buildProactiveDirective("boot_greeting", nil, nil, nil, nil, nil, "", "", &hour),
+		buildProactiveDirective("voice_imitation_ready", nil, nil, nil, nil, nil, "", "Luis", &hour),
+		buildProactiveDirective("voice_imitation_failed", nil, nil, nil, nil, nil, "", "Luis", &hour),
+		buildProactiveDirective("lyrics_ready", nil, nil, nil, nil, nil, "Song", "", &hour),
+		buildProactiveDirective("approach_callout", nil, nil, nil, nil, nil, "", "", &hour),
+		buildProactiveDirective("silent_stare_tease", nil, nil, nil, nil, nil, "", "", &hour),
+		buildProactiveDirective("game_callout", nil, &domain.GameCalloutContext{GameID: "space_shooter", Event: "life_lost", PlayerName: "Luis", Lives: 2, MaxLives: 3}, nil, nil, nil, "", "", &hour),
+		buildProactiveDirective("dj_listen_prompt", nil, nil, &domain.DJContext{CurrentTrackTitle: "Track"}, nil, nil, "", "", &hour),
+		buildProactiveDirective("dj_banter", nil, nil, &domain.DJContext{CurrentVibe: "chill"}, nil, nil, "", "", &hour),
+		buildProactiveDirective("game_over", &domain.GameOverContext{GameID: "neon_pong", PlayerName: "Luis", Score: 1200, Rank: 1, TotalPlayers: 3}, nil, nil, nil, nil, "", "", &hour),
+	}
+	legacyWords := []string{"coqueta", "coqueto", "rebelde", "picante", "descarada", "picadísima", "con chispa", "picardía"}
+	for i, d := range directives {
+		if strings.TrimSpace(d) == "" {
+			t.Fatalf("directive %d is empty", i)
+		}
+		lower := strings.ToLower(d)
+		for _, w := range legacyWords {
+			if strings.Contains(lower, w) {
+				t.Errorf("directive %d still contains legacy term %q: %s", i, w, d)
+			}
+		}
+	}
+}
+
+func TestJEVRoutesTechSelfKnowledgeWithDeterministicFallback(t *testing.T) {
+	// 1. JEV understands indirect natural phrasing even without explicit keywords
+	decJEV := resolveGameRouting(
+		context.Background(),
+		fakeGameRouter{verdict: domain.GameRouteVerdict{AsksTechKnowledge: 0.91, Source: "jev"}},
+		domain.GameRouteInput{UserMessage: "¿Y todo esto corre en tu compu o en la nube?"},
+		"",
+	)
+	if !decJEV.InjectTechPrompt {
+		t.Fatalf("expected JEV AsksTechKnowledge=0.91 to inject tech prompt: %+v", decJEV)
+	}
+
+	// 2. JEV suppresses tech prompt on casual voice compliments
+	decCasual := resolveGameRouting(
+		context.Background(),
+		fakeGameRouter{verdict: domain.GameRouteVerdict{AsksTechKnowledge: 0.04, Source: "jev"}},
+		domain.GameRouteInput{UserMessage: "Te quedó bien chévere tu voz nueva"},
+		"",
+	)
+	if decCasual.InjectTechPrompt {
+		t.Fatalf("expected JEV AsksTechKnowledge=0.04 to keep tech prompt off: %+v", decCasual)
+	}
+
+	// 3. When JEV fails/times out, deterministic fallback still catches Whisper typos ("tecnológías")
+	decFallback := resolveGameRouting(
+		context.Background(),
+		fakeGameRouter{verdict: domain.GameRouteVerdict{Source: "error:Transport"}, err: errors.New("timeout")},
+		domain.GameRouteInput{UserMessage: "O sea, ¿qué tecnológías usas tú, Sera?"},
+		"",
+	)
+	if !decFallback.InjectTechPrompt {
+		t.Fatalf("expected deterministic fallback to inject tech prompt on Whisper typo: %+v", decFallback)
 	}
 }

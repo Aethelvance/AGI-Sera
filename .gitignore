@@ -64,3 +64,9 @@ backend/bin/
 backend/data/
 backend/workers/vision/*.pt
 backend/workers/vision/*.ts
+
+# Local personal chat datasets & raw voice samples (never commit)
+Chat de WhatsApp*.txt
+/voz*.opus
+/voz*.mp3
+/voz*.wav

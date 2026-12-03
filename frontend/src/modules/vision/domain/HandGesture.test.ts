@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { HandGestureController } from './HandGesture'
+import {
+  classifyHandVisuals,
+  HandGestureController,
+  isInsideArcadeBounds,
+} from './HandGesture'
 import type { HandLandmarkPoint } from './HandGesture'
 
 function makeHand(options: {
@@ -231,5 +235,21 @@ describe('HandGestureController', () => {
     expect(soloHorns.djBoothCall).toBe(false)
     expect(soloHorns.mode).toBe('none')
     expect(soloHorns.deltaAzimuth).toBe(0)
+  })
+
+  it('classifies hand visuals and verifies exact 8%-92% arcade tracking bounds', () => {
+    const visuals = classifyHandVisuals([
+      makeHand({ cx: 0.25, cy: 0.5, pinch: true }),
+      makeHand({ cx: 0.75, cy: 0.5, victory: true }),
+    ])
+    expect(visuals).toHaveLength(2)
+    expect(visuals[0].pose).toBe('pinch')
+    expect(visuals[1].pose).toBe('victory_v')
+    expect(visuals[0].landmarks).toHaveLength(21)
+
+    expect(isInsideArcadeBounds(0.5, 0.5)).toBe(true)
+    expect(isInsideArcadeBounds(0.08, 0.92)).toBe(true)
+    expect(isInsideArcadeBounds(0.04, 0.5)).toBe(false)
+    expect(isInsideArcadeBounds(0.5, 0.96)).toBe(false)
   })
 })

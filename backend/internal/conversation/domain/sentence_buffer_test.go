@@ -80,3 +80,48 @@ func TestSentenceBufferCutsLongFirstClauseAtCommaWithoutSplittingWords(t *testin
 		t.Errorf("second clause = %q", got[1])
 	}
 }
+
+func TestSentenceBufferMergesMicroExclamationsToPreventTTSEosLoops(t *testing.T) {
+	buf := NewSentenceBuffer()
+
+	// Ultra-short 1-2 word openings like "¿Sí? " or "¿En serio? " must stay attached to the next sentence
+	if got := buf.Push("¿Sí? "); len(got) != 0 {
+		t.Fatalf("expected micro-question to stay buffered, got %v", got)
+	}
+	got := buf.Push("Bueno, qué bueno que te guste. ")
+	if len(got) != 1 || got[0] != "¿Sí? Bueno, qué bueno que te guste." {
+		t.Fatalf("expected merged natural sentence, got %v", got)
+	}
+}
+
+func TestSentenceBufferNormalizesEssayPunctuationForSpeech(t *testing.T) {
+	buf := NewSentenceBuffer()
+	var out []string
+	out = append(out, buf.Push("Uno cortito: La tarde pasa; el café se enfría a las 14:30. ")...)
+	if tail := buf.Flush(); tail != "" {
+		out = append(out, tail)
+	}
+	want := "Uno cortito. La tarde pasa, el café se enfría a las 14:30."
+	if len(out) != 1 || out[0] != want {
+		t.Fatalf("got %v, want [%q]", out, want)
+	}
+}
+
+func TestSentenceBufferKeepsMidSentenceHesitationIntact(t *testing.T) {
+	cases := []string{
+		"La verdad es que, eh... eh... no me acuerdo bien.",
+		"A ver... este... yo creo que al final conviene hacerlo simple.",
+		"Espera... eh... creo que ahí me confundí un poco.",
+	}
+	for _, want := range cases {
+		buf := NewSentenceBuffer()
+		var out []string
+		out = append(out, buf.Push(want+" ")...)
+		if tail := buf.Flush(); tail != "" {
+			out = append(out, tail)
+		}
+		if len(out) != 1 || out[0] != want {
+			t.Fatalf("expected hesitation phrase %q to stay in one TTS chunk, got %v", want, out)
+		}
+	}
+}

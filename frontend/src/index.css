@@ -239,3 +239,24 @@ progress.sera-download-bar::-moz-progress-bar {
   background: linear-gradient(90deg, #ffffff, #ff1f4b);
   border-radius: 9999px;
 }
+
+/* Size-aware perceptual camera panel (container queries with safe stacked fallback) */
+.sera-vision-panel {
+  container-type: inline-size;
+}
+
+.sera-vision-telemetry-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.45rem 0.9rem;
+}
+
+@container (min-width: 390px) {
+  .sera-vision-telemetry-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sera-vision-telemetry-span-full {
+    grid-column: 1 / -1;
+  }
+}

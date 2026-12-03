@@ -118,6 +118,14 @@ func (c *Client) RouteGameIntent(
 				"false": "No name or nickname was given yet (e.g. user only said 'imita mi voz' or 'imítame Sera').",
 			},
 		},
+		"asks_self_architecture": {
+			Type:         "noul",
+			Instructions: "Considering `user_message` and `recent_turns`, judge whether the user is asking about Sera's creator (Luis Verástegui / Aethelvance), how Sera works internally, what technologies/models/languages/stack/architecture power her voice, vision, particles, or backend, why she has a human voice, whether she runs locally or in the cloud, or what capabilities she has.",
+			Criteria: map[string]string{
+				"true":  "Asks who made/created/programmed Sera, what technologies/models/stack/architecture she uses (even with Spanish ASR typos like 'tecnológías'), how her voice, vision, 3D particles, games, or music work internally, why her voice sounds human, where she runs, or what she knows how to do.",
+				"false": "Casual conversation, greeting, poem, joke, life/food opinion, simple compliment on her voice ('me gusta tu voz', 'te quedó chévere esta voz nueva'), or directly commanding music/games/voice imitation without asking how she is built.",
+			},
+		},
 	}
 
 	if input.ActiveImitatedVoiceName != "" {
@@ -208,6 +216,7 @@ func (c *Client) RouteGameIntent(
 	voiceImitVal, okVoiceImit := readNoul(parsed.Answers["wants_voice_imitation"])
 	voiceNameVal, okVoiceName := readNoul(parsed.Answers["has_imitation_name"])
 	voiceResetVal, okVoiceReset := readNoul(parsed.Answers["wants_voice_reset"])
+	techVal, okTech := readNoul(parsed.Answers["asks_self_architecture"])
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 {
 		return convdomain.GameRouteVerdict{
 			Source:    "error:MalformedVerdict",
@@ -229,6 +238,9 @@ func (c *Client) RouteGameIntent(
 	}
 	if !okVoiceReset {
 		voiceResetVal = 0
+	}
+	if !okTech {
+		techVal = 0
 	}
 
 	stopProb := 0.0
@@ -256,6 +268,7 @@ func (c *Client) RouteGameIntent(
 		WantsVoiceImitation:     voiceImitVal,
 		HasImitationName:        voiceNameVal,
 		WantsVoiceReset:         voiceResetVal,
+		AsksTechKnowledge:       techVal,
 		Source:                  "jev",
 		Model:                   c.model,
 		LatencyMs:               latencyMs,

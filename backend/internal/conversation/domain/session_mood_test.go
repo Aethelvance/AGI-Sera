@@ -31,7 +31,7 @@ func TestSessionMoodEngineSpikesPiqueAndDecaysHomeostatically(t *testing.T) {
 	if afterPong.DifficultyBoost < 0.45 {
 		t.Fatalf("expected reactive difficulty boost >= 0.45, got %.2f", afterPong.DifficultyBoost)
 	}
-	if afterPong.DominantTone != "picada y competitiva" {
+	if afterPong.DominantTone != "competitiva y burlona tranquila" {
 		t.Fatalf("unexpected dominant tone: %q", afterPong.DominantTone)
 	}
 	if len(afterPong.Memories) == 0 || !strings.Contains(afterPong.Memories[0], "Pong") {
@@ -85,8 +85,10 @@ func TestSessionMoodPromptBlockOmitsRawTelemetryNumbers(t *testing.T) {
 		Aburrimiento:    0.10,
 		Cercania:        0.65,
 		DifficultyBoost: 0.45,
-		DominantTone:    "picada y competitiva",
+		DominantTone:    "competitiva y burlona tranquila",
 		Memories:        []string{"Luis rompió el récord en Pong"},
+		RecentOpeners:   []string{"sí claro", "ojo esa"},
+		CooldownMarkers: []string{"ojo", "chévere"},
 		UserEmotion:     &EmotionalCue{Label: "alegre y con energía alta", State: "alegre", Confidence: 0.88, Source: "multimodal"},
 	}
 	block := snap.FormatPromptBlock()
@@ -95,7 +97,66 @@ func TestSessionMoodPromptBlockOmitsRawTelemetryNumbers(t *testing.T) {
 			t.Errorf("prompt block leaked raw telemetry %q:\n%s", forbidden, block)
 		}
 	}
-	if !strings.Contains(block, "picada y competitiva") || !strings.Contains(block, "alegre y con energía alta") {
-		t.Errorf("prompt block missing qualitative mood/emotion cues:\n%s", block)
+	for _, expected := range []string{
+		"competitiva y burlona tranquila",
+		"alegre y con energía alta",
+		"No empieces igual que tus últimos turnos: sí claro | ojo esa.",
+		"Expresiones en enfriamiento (no las repitas ahora): ojo, chévere.",
+	} {
+		if !strings.Contains(block, expected) {
+			t.Errorf("prompt block missing expected cue %q:\n%s", expected, block)
+		}
+	}
+}
+
+func TestSessionMoodEngine_AntiRepetitionOpenersAndMarkerCooldowns(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	eng := NewSessionMoodEngine(t0)
+
+	// Baseline tone must be calm and grounded (never theatrical)
+	base := eng.Snapshot(t0)
+	if base.DominantTone != "tranquila y con confianza" {
+		t.Fatalf("expected baseline tone 'tranquila y con confianza', got %q", base.DominantTone)
+	}
+
+	// Turn 1: triggers "ojo" (cooldown 6) and must NOT falsely trigger "ala" inside "palabra"
+	s1 := eng.RecordAssistantTurn(t0.Add(1*time.Second), "Ojo, esa palabra ni la inventaste tú.")
+	if len(s1.RecentOpeners) != 1 || s1.RecentOpeners[0] != "ojo esa palabra" {
+		t.Fatalf("unexpected openers after turn 1: %v", s1.RecentOpeners)
+	}
+	if len(s1.CooldownMarkers) != 1 || s1.CooldownMarkers[0] != "ojo" {
+		t.Fatalf("expected only 'ojo' on cooldown (not 'ala' from 'palabra'), got %v", s1.CooldownMarkers)
+	}
+
+	// Turns 2..7: 6 neutral turns -> opener ring buffer caps at 6 and "ojo" expires on turn 7 (7 - 1 = 6 >= 6)
+	neutralReplies := []string{
+		"Bueno, igual suena bastante simple.",
+		"Seguro te toma menos de diez minutos.",
+		"Claro, tampoco es que sea imposible.",
+		"Igual podemos probar otra cosa luego.",
+		"Mejor vemos primero cómo queda esto.",
+		"También depende de cuánto tiempo tengas.",
+	}
+	var last SessionMoodSnapshot
+	for i, reply := range neutralReplies {
+		last = eng.RecordAssistantTurn(t0.Add(time.Duration(i+2)*time.Second), reply)
+	}
+	if len(last.RecentOpeners) != maxRecentOpeners {
+		t.Fatalf("expected opener ring buffer capped at %d, got %d (%v)", maxRecentOpeners, len(last.RecentOpeners), last.RecentOpeners)
+	}
+	for _, op := range last.RecentOpeners {
+		if op == "ojo esa palabra" {
+			t.Fatalf("expected oldest opener 'ojo esa palabra' to be evicted, still in %v", last.RecentOpeners)
+		}
+	}
+	if len(last.CooldownMarkers) != 0 {
+		t.Fatalf("expected 'ojo' cooldown to expire after 6 turns, still active: %v", last.CooldownMarkers)
+	}
+
+	// Reset must clear both openers and marker cooldowns cleanly
+	eng.RecordAssistantTurn(t0.Add(20*time.Second), "Ala, qué chévere quedó eso.")
+	resetSnap := eng.Reset(t0.Add(21 * time.Second))
+	if len(resetSnap.RecentOpeners) != 0 || len(resetSnap.CooldownMarkers) != 0 {
+		t.Fatalf("expected Reset() to clear anti-repetition state, got openers=%v markers=%v", resetSnap.RecentOpeners, resetSnap.CooldownMarkers)
 	}
 }

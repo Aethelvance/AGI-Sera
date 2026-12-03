@@ -34,6 +34,22 @@ DEFAULT_VOICE_FALLBACK = "hutao_jp_warm"
 MODEL_ID = os.environ.get("QWEN_TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-0.6B-Base")
 HF_CACHE_DIR = Path(os.environ.get("HF_HOME", str(BASE_DIR / "models" / "qwen3-tts")))
 STREAM_CHUNK_SIZE = int(os.environ.get("QWEN_STREAM_CHUNK_SIZE", "8"))
+# Conservative anti-EOS-miss decoding & trailing-silence safeguards (12 Hz token rate)
+TTS_TEMPERATURE = float(os.environ.get("QWEN_TTS_TEMPERATURE", "0.75"))
+TTS_TOP_P = float(os.environ.get("QWEN_TTS_TOP_P", "0.90"))
+TTS_REPETITION_PENALTY = float(os.environ.get("QWEN_TTS_REPETITION_PENALTY", "1.18"))
+TRAILING_SILENCE_RMS = 0.008
+SPEECH_ACTIVE_RMS = 0.015
+MAX_TRAILING_SILENT_CHUNKS = 2
+
+
+def _estimate_max_new_tokens(text: str) -> int:
+    """Computes a generous yet bounded 12 Hz token budget so Qwen3-TTS never enters an EOS-miss babble loop."""
+    clean_len = len(text.strip())
+    # Allow relaxed Spanish pacing (~7.5 chars/sec) plus generous 1.8s natural pause margin
+    est_sec = max(2.2, (clean_len / 7.5) + 1.8)
+    tokens = int(est_sec * 12)
+    return max(26, min(360, tokens))
 
 LANG_MAP = {
     "es": "Spanish",
@@ -166,6 +182,10 @@ async def lifespan(_app: FastAPI):
         language="Spanish",
         ref_audio=active_ref_wav,
         ref_text=active_ref_text,
+        max_new_tokens=32,
+        temperature=TTS_TEMPERATURE,
+        top_p=TTS_TOP_P,
+        repetition_penalty=TTS_REPETITION_PENALTY,
         chunk_size=STREAM_CHUNK_SIZE,
     ):
         pass
@@ -310,6 +330,7 @@ def synthesize(req: SynthesizeRequest) -> Response:
     language = LANG_MAP.get(req.lang.lower(), "Spanish")
 
     t0 = time.perf_counter()
+    max_tokens = _estimate_max_new_tokens(text)
     with synth_lock:
         resolved_id, ref_wav, ref_text = _resolve_voice(req.voice)
         try:
@@ -318,6 +339,10 @@ def synthesize(req: SynthesizeRequest) -> Response:
                 language=language,
                 ref_audio=ref_wav,
                 ref_text=ref_text,
+                max_new_tokens=max_tokens,
+                temperature=TTS_TEMPERATURE,
+                top_p=TTS_TOP_P,
+                repetition_penalty=TTS_REPETITION_PENALTY,
             )
         except torch.cuda.OutOfMemoryError as exc:
             if torch.cuda.is_available():
@@ -378,6 +403,9 @@ async def synthesize_stream(req: SynthesizeRequest, request: Request) -> Streami
     def producer() -> None:
         t0 = time.perf_counter()
         pending: tuple[bytes, float] | None = None
+        max_tokens = _estimate_max_new_tokens(text)
+        speech_started = False
+        trailing_silent_chunks = 0
         try:
             with synth_lock:
                 if cancel_event.is_set():
@@ -389,12 +417,27 @@ async def synthesize_stream(req: SynthesizeRequest, request: Request) -> Streami
                     language=language,
                     ref_audio=ref_wav,
                     ref_text=ref_text,
+                    max_new_tokens=max_tokens,
+                    temperature=TTS_TEMPERATURE,
+                    top_p=TTS_TOP_P,
+                    repetition_penalty=TTS_REPETITION_PENALTY,
                     chunk_size=STREAM_CHUNK_SIZE,
                 ):
                     if cancel_event.is_set():
                         return
                     if len(audio_chunk) == 0:
                         continue
+
+                    chunk_arr = np.asarray(audio_chunk, dtype=np.float32)
+                    chunk_rms = float(np.sqrt(np.mean(np.square(chunk_arr)))) if chunk_arr.size else 0.0
+                    if chunk_rms >= SPEECH_ACTIVE_RMS:
+                        speech_started = True
+                        trailing_silent_chunks = 0
+                    elif speech_started and chunk_rms < TRAILING_SILENCE_RMS:
+                        trailing_silent_chunks += 1
+                        if trailing_silent_chunks >= MAX_TRAILING_SILENT_CHUNKS:
+                            break
+
                     wav_bytes = encode_wav_pcm16(audio_chunk, sr)
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 

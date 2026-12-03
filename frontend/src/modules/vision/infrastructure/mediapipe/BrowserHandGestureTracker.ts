@@ -1,6 +1,6 @@
 import { FaceLandmarker, FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision'
 import { FacialEmotionStabilizer } from '../../domain/FacialEmotionStabilizer'
-import { HandGestureController } from '../../domain/HandGesture'
+import { classifyHandVisuals, HandGestureController } from '../../domain/HandGesture'
 import type { ActiveGestureMode, HandLandmarkPoint } from '../../domain/HandGesture'
 import {
   isGameInputLocked,
@@ -11,6 +11,7 @@ import {
   publishFacialExpressionState,
   publishPrimaryHandState,
   publishTankControlState,
+  publishTrackedHandsVisual,
   publishTwoPalmsUpState,
   pushGestureCameraDelta,
   pushVictoryVolumeDelta,
@@ -206,6 +207,7 @@ export class BrowserHandGestureTracker {
         )
 
         const cmd = this.controller.update(hands)
+        publishTrackedHandsVisual(classifyHandVisuals(hands))
         publishDualPinchState(cmd.dualPinch)
         publishPrimaryHandState(cmd.primaryHand)
         publishTankControlState(cmd.tankControl)

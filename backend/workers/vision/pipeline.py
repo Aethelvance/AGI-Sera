@@ -100,7 +100,7 @@ class VisionPipeline:
         try:
             print("[vision-worker] loading MediaPipe Face + Hand Landmarker...")
             self._mp_tracker = MediaPipeTracker()
-            print("[vision-worker] loading YOLOE-11s-seg (curated common objects)...")
+            print("[vision-worker] loading YOLOE-26l-seg (curated English object prompts)...")
             self._obj_detector = OpenVocabObjectDetector()
             self._detector_backend = self._obj_detector.backend_name
             print(f"[vision-worker] detector ready: {self._detector_backend}")

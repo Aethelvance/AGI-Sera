@@ -748,7 +748,7 @@ func (r *Registry) execStartVoiceImitation(call convdomain.ToolCall) (convdomain
 		"armed":       true,
 		"name":        cleanName,
 		"durationSec": 7,
-		"instruction": "Cuando termines de hablar esta frase, tus partículas mostrarán automáticamente la cuenta regresiva de 7 segundos y grabarán su voz. Dile ahora con chispa que cuando empiece la cuenta regresiva hable seguido durante 7 segundos para que puedas imitar su voz.",
+		"instruction": "Cuando termines de hablar esta frase, tus partículas mostrarán automáticamente la cuenta regresiva de 7 segundos y grabarán su voz. Dile ahora con naturalidad que cuando empiece la cuenta regresiva hable seguido durante 7 segundos para que puedas imitar su voz.",
 	})
 	return convdomain.ToolExecutionResult{
 		ToolCallID: call.ID,

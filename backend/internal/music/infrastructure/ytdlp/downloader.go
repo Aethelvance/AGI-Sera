@@ -33,15 +33,37 @@ var progressPercentRe = regexp.MustCompile(`(\d{1,3}(?:\.\d+)?)%`)
 
 // Downloader implements domain.AudioDownloaderPort via host yt-dlp + ffmpeg binaries.
 type Downloader struct {
-	ytdlpBin  string
-	ffmpegBin string
+	ytdlpBin           string
+	ffmpegBin          string
+	cookiesFromBrowser string
+	cookiesFile        string
 }
 
 func NewDownloader() *Downloader {
-	return &Downloader{
-		ytdlpBin:  "yt-dlp",
-		ffmpegBin: "ffmpeg",
+	ytdlpBin := strings.TrimSpace(os.Getenv("YTDLP_BIN"))
+	if ytdlpBin == "" {
+		if st, err := os.Stat("bin/yt-dlp"); err == nil && !st.IsDir() {
+			ytdlpBin = "bin/yt-dlp"
+		} else {
+			ytdlpBin = "yt-dlp"
+		}
 	}
+	return &Downloader{
+		ytdlpBin:           ytdlpBin,
+		ffmpegBin:          "ffmpeg",
+		cookiesFromBrowser: strings.TrimSpace(os.Getenv("YTDLP_COOKIES_FROM_BROWSER")),
+		cookiesFile:        strings.TrimSpace(os.Getenv("YTDLP_COOKIES_FILE")),
+	}
+}
+
+func (d *Downloader) authArgs() []string {
+	if d.cookiesFile != "" {
+		return []string{"--cookies", d.cookiesFile}
+	}
+	if d.cookiesFromBrowser != "" {
+		return []string{"--cookies-from-browser", d.cookiesFromBrowser}
+	}
+	return nil
 }
 
 type rawSearchEntry struct {
@@ -62,15 +84,17 @@ func (d *Downloader) Search(ctx context.Context, query string, maxResults int) (
 	searchCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(
-		searchCtx,
-		d.ytdlpBin,
+	searchArgs := make([]string, 0, 8)
+	searchArgs = append(searchArgs, d.authArgs()...)
+	searchArgs = append(
+		searchArgs,
 		"--dump-json",
 		"--flat-playlist",
 		"--no-warnings",
 		"--no-playlist",
 		fmt.Sprintf("ytsearch%d:%s", maxResults, strings.TrimSpace(query)),
 	)
+	cmd := exec.CommandContext(searchCtx, d.ytdlpBin, searchArgs...)
 	configureProcessGroupKill(cmd)
 
 	var stdout, stderr bytes.Buffer
@@ -144,9 +168,10 @@ func (d *Downloader) DownloadAndNormalize(
 		onProgress(domain.StatusDownloading, 12, fmt.Sprintf("Descargando «%s»…", candidate.Title))
 	}
 
-	dlCmd := exec.CommandContext(
-		dlCtx,
-		d.ytdlpBin,
+	dlArgs := make([]string, 0, 14)
+	dlArgs = append(dlArgs, d.authArgs()...)
+	dlArgs = append(
+		dlArgs,
 		"--no-playlist",
 		"--no-warnings",
 		"--newline",
@@ -157,6 +182,7 @@ func (d *Downloader) DownloadAndNormalize(
 		"-o", rawTemplate,
 		candidate.URL,
 	)
+	dlCmd := exec.CommandContext(dlCtx, d.ytdlpBin, dlArgs...)
 	configureProcessGroupKill(dlCmd)
 
 	stdoutPipe, err := dlCmd.StdoutPipe()

@@ -73,11 +73,26 @@ func TestStripYouTubeTitleNoise(t *testing.T) {
 		"Nightcore - Oye Niña (Lyrics)":            "Oye Niña",
 		"Oye Niña [AMV Sub Español]":               "Oye Niña",
 		"Firework (Rock Version) (Lyrics) - AMV":   "Firework",
+		"Tu nana [Subtitulado]":                    "Tu nana",
+		"Tu nana (Subtítulos en Español)":          "Tu nana",
+		"Tu nana [Con Letra HD]":                   "Tu nana",
 	}
 	for in, want := range cases {
 		if got := StripYouTubeTitleNoise(in); got != want {
 			t.Fatalf("StripYouTubeTitleNoise(%q) = %q, want %q", in, got, want)
 		}
+	}
+
+	cleanTitle, cleanArtist := splitCleanMetadata("Babi - Tu nana [Subtitulado]", "Shine Potato")
+	if cleanTitle != "Tu nana" || cleanArtist != "Babi" {
+		t.Fatalf("splitCleanMetadata = (%q, %q), want (\"Tu nana\", \"Babi\")", cleanTitle, cleanArtist)
+	}
+
+	if isPlausibleLyricsLengthForDuration(strings.Repeat("a", 12776), 182) {
+		t.Fatalf("expected 12,776-char cypher lyrics to be rejected for a 182s track")
+	}
+	if !isPlausibleLyricsLengthForDuration(strings.Repeat("a", 1800), 182) {
+		t.Fatalf("expected 1,800-char lyrics to pass duration length gate for a 182s track")
 	}
 }
 

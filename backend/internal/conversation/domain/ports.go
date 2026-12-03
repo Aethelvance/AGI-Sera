@@ -10,6 +10,7 @@ type LLMGatewayPort interface {
 		awareness VisualAwareness,
 		mood SessionMoodSnapshot,
 		gameState LiveGameState,
+		includeTechPrompt bool,
 		includeGamePrompt bool,
 		includeMusicPrompt bool,
 		voiceImitationPrompt string,

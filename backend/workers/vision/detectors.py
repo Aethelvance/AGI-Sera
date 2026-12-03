@@ -25,7 +25,12 @@ from transformers import (
 
 from color_analyzer import GarmentColorResult, analyze_garment_color
 from stabilizer import RawGarment, RawGaze, RawObjectItem
-from vocabulary import ALL_CURATED_PROMPTS, is_eyewear_prompt, map_common_object
+from vocabulary import (
+    ALL_CURATED_PROMPTS,
+    is_distractor_prompt,
+    is_eyewear_prompt,
+    map_common_object,
+)
 
 MODELS_ROOT = Path(__file__).resolve().parents[2] / "models" / "vision"
 MP_MODELS_DIR = MODELS_ROOT / "mediapipe"
@@ -292,40 +297,46 @@ class MediaPipeTracker:
 
 
 class OpenVocabObjectDetector:
-    """YOLOE-11s-seg tuned to a curated set of everyday objects & eyewear for high precision."""
+    """YOLOE-26l-seg (NMS-free open-vocabulary) tuned to curated English object prompts."""
 
     def __init__(self) -> None:
         YOLO_MODELS_DIR.mkdir(parents=True, exist_ok=True)
         self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        self.backend_name = "yoloe-11s-seg"
+        self.use_half = self.device != "cpu"
+        self.backend_name = "yoloe-26l-seg"
         self._model = self._load_model()
 
     def _load_model(self):
         from ultralytics import YOLOE, YOLOWorld
 
-        yoloe_path = YOLO_MODELS_DIR / "yoloe-11s-seg.pt"
-        try:
-            model = YOLOE(str(yoloe_path))
-            model.to(self.device)
-            with torch.inference_mode():
-                text_pe = model.get_text_pe(ALL_CURATED_PROMPTS)
-                model.set_classes(ALL_CURATED_PROMPTS, text_pe)
-            del text_pe
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            self.backend_name = f"yoloe-11s-seg ({len(ALL_CURATED_PROMPTS)})"
-            return model
-        except Exception as exc:
-            print(f"[vision-worker] YOLOE-11s-seg unavailable ({exc}); falling back to YOLO-World v2-s")
-            world_path = YOLO_MODELS_DIR / "yolov8s-worldv2.pt"
-            model = YOLOWorld(str(world_path))
-            model.to(self.device)
-            with torch.inference_mode():
-                model.set_classes(ALL_CURATED_PROMPTS)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            self.backend_name = f"yolov8s-worldv2 ({len(ALL_CURATED_PROMPTS)})"
-            return model
+        candidates = (
+            ("yoloe-26l-seg", YOLO_MODELS_DIR / "yoloe-26l-seg.pt"),
+            ("yoloe-11s-seg", YOLO_MODELS_DIR / "yoloe-11s-seg.pt"),
+        )
+        for name, weight_path in candidates:
+            try:
+                model = YOLOE(str(weight_path))
+                model.to(self.device)
+                with torch.inference_mode():
+                    text_pe = model.get_text_pe(ALL_CURATED_PROMPTS)
+                    model.set_classes(ALL_CURATED_PROMPTS, text_pe)
+                del text_pe
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                self.backend_name = f"{name} ({len(ALL_CURATED_PROMPTS)})"
+                return model
+            except Exception as exc:
+                print(f"[vision-worker] {name} unavailable ({exc}); trying next fallback")
+
+        world_path = YOLO_MODELS_DIR / "yolov8s-worldv2.pt"
+        model = YOLOWorld(str(world_path))
+        model.to(self.device)
+        with torch.inference_mode():
+            model.set_classes(ALL_CURATED_PROMPTS)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        self.backend_name = f"yolov8s-worldv2 ({len(ALL_CURATED_PROMPTS)})"
+        return model
 
     def detect(self, frame_bgr: np.ndarray, mp_res: MediaPipeFrameResult) -> ObjectScanResult:
         res = ObjectScanResult()
@@ -335,9 +346,10 @@ class OpenVocabObjectDetector:
         with torch.inference_mode():
             preds = self._model.predict(
                 frame_bgr,
-                conf=0.26,
+                conf=0.30,
                 iou=0.45,
-                imgsz=512,
+                imgsz=640,
+                half=self.use_half,
                 device=self.device,
                 retina_masks=False,
                 verbose=False,
@@ -359,6 +371,9 @@ class OpenVocabObjectDetector:
                 continue
 
             prompt = ALL_CURATED_PROMPTS[cls_idx]
+            if is_distractor_prompt(prompt):
+                continue
+
             conf = float(confs[i])
             box = Box2D(
                 float(xyxy[i][0]),
@@ -373,7 +388,7 @@ class OpenVocabObjectDetector:
                     mp_res.eye_band_box is not None
                     and box.intersects(mp_res.eye_band_box)
                     and box.width <= mp_res.eye_band_box.width * 1.45
-                    and conf >= 0.28
+                    and conf >= 0.30
                 ):
                     res.glasses_detected = True
                     if conf > res.glasses_confidence:
@@ -392,19 +407,19 @@ class OpenVocabObjectDetector:
             if not label:
                 continue
 
-            if label == "gorra" and conf >= 0.30:
+            if label in ("gorra", "gorro", "sombrero", "casco") and conf >= 0.36:
                 if mp_res.face_box is not None:
                     head_region = Box2D(
-                        mp_res.face_box.x1 - mp_res.face_box.width * 0.45,
-                        max(0.0, mp_res.face_box.y1 - mp_res.face_box.height * 0.85),
-                        mp_res.face_box.x2 + mp_res.face_box.width * 0.45,
-                        mp_res.face_box.y1 + mp_res.face_box.height * 0.45,
+                        mp_res.face_box.x1 - mp_res.face_box.width * 0.55,
+                        max(0.0, mp_res.face_box.y1 - mp_res.face_box.height * 0.95),
+                        mp_res.face_box.x2 + mp_res.face_box.width * 0.55,
+                        mp_res.face_box.y1 + mp_res.face_box.height * 0.55,
                     )
                     if box.intersects(head_region):
                         res.hat_box = box
                         res.boxes.append(
                             VisualDetectionBox(
-                                label="gorra",
+                                label=label,
                                 category="glasses",
                                 confidence=conf,
                                 box=box,
@@ -412,23 +427,36 @@ class OpenVocabObjectDetector:
                         )
                         continue
 
-            if (box.area / frame_area) > 0.38:
+            if (box.area / frame_area) > 0.42:
                 continue
 
             # 2. Match against MediaPipe hands -> En mano Izq / Der vs Otros objetos
+            # Tightened padding (+18%) + overlap/center check prevents background cups behind
+            # an empty fist from being falsely reported as held in hand.
             matched_hand: str | None = None
             best_dist = float("inf")
             for hand in mp_res.hands:
-                pad_x = hand.box.width * 0.45
-                pad_y = hand.box.height * 0.45
-                expanded_hand = hand.box.expanded(pad_x, pad_y)
-                if expanded_hand.intersects(box):
-                    dist = math.hypot(hand.palm_x - box.cx, hand.palm_y - box.cy)
-                    if dist < best_dist:
-                        best_dist = dist
-                        matched_hand = hand.side
+                pad_x = hand.box.width * 0.18
+                pad_y = hand.box.height * 0.18
+                tight_hand = hand.box.expanded(pad_x, pad_y)
+                if not tight_hand.intersects(box):
+                    continue
+                inter_x = max(0.0, min(tight_hand.x2, box.x2) - max(tight_hand.x1, box.x1))
+                inter_y = max(0.0, min(tight_hand.y2, box.y2) - max(tight_hand.y1, box.y1))
+                inter_area = inter_x * inter_y
+                min_area = max(1.0, min(hand.box.area, box.area))
+                center_near = (
+                    tight_hand.x1 <= box.cx <= tight_hand.x2
+                    and tight_hand.y1 <= box.cy <= tight_hand.y2
+                )
+                if (inter_area / min_area) < 0.18 and not center_near:
+                    continue
+                dist = math.hypot(hand.palm_x - box.cx, hand.palm_y - box.cy)
+                if dist < best_dist:
+                    best_dist = dist
+                    matched_hand = hand.side
 
-            if matched_hand == "left" and conf >= 0.28:
+            if matched_hand == "left" and conf >= 0.42:
                 res.holding_left.append(RawObjectItem(label=label, confidence=conf))
                 res.boxes.append(
                     VisualDetectionBox(
@@ -438,7 +466,7 @@ class OpenVocabObjectDetector:
                         box=box,
                     )
                 )
-            elif matched_hand == "right" and conf >= 0.28:
+            elif matched_hand == "right" and conf >= 0.42:
                 res.holding_right.append(RawObjectItem(label=label, confidence=conf))
                 res.boxes.append(
                     VisualDetectionBox(
@@ -448,7 +476,7 @@ class OpenVocabObjectDetector:
                         box=box,
                     )
                 )
-            elif conf >= 0.44:
+            elif conf >= 0.48:
                 res.nearby.append(RawObjectItem(label=label, confidence=conf))
                 res.boxes.append(
                     VisualDetectionBox(

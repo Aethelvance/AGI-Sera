@@ -221,8 +221,7 @@ func buildProactiveDirective(
 	case "boot_greeting":
 		period := dayPeriodSpanish(localHour)
 		return fmt.Sprintf(
-			"MOMENTO EN VIVO — ACABAS DE DESPERTAR: Acabas de abrir los ojos y aparecer en el espacio frente al usuario (momento del día: %s). NO llames herramientas. Improvisa con total frescura 1 o 2 frases cortas, vivas y con tu chispa rebelde-coqueta saludando al mundo o comentando esta %s (si tienes el clima real de tu ciudad o ya ves a alguien frente a ti, puedes soltar un guiño súper natural y ligero sin sonar como noticiero ni escáner). Nunca recites funciones ni suenes como menú.",
-			period,
+			"[Arranque] Acabas de aparecer (%s). NO llames herramientas. Di un saludo corto, llano y relajado (1 o 2 frases breves, cero metáforas poéticas ni relleno sobre el clima o la hora).",
 			period,
 		)
 	case "voice_imitation_ready":
@@ -231,17 +230,16 @@ func buildProactiveDirective(
 			name = "tú"
 		}
 		return fmt.Sprintf(
-			"MOMENTO EN VIVO: Acabas de atrapar la voz de '%s' y esta misma respuesta YA sale hablando con su voz. NO llames herramientas. Improvisa con chispa, picardía y soltura en 1 o 2 frases cortas presumiendo que ya suenas como %s y preguntándole qué tal le parece o si quiere que sigas así un rato o regreses a tu voz normal.",
-			name,
+			"[Voz imitada lista] Ya estás hablando con la voz de '%s'. NO llames herramientas. Coméntalo simple y con humor seco en 1 frase corta o 2 breves, viendo qué le parece.",
 			name,
 		)
 	case "voice_imitation_failed":
 		name := strings.TrimSpace(imitatedName)
 		if name == "" {
-			return "MOMENTO EN VIVO: Terminó la cuenta regresiva de siete segundos para imitar voz, pero casi no alcanzaste a escuchar una voz clara. NO llames herramientas. Díselo con humor ligero en 1 o 2 frases cortas, sin sonar técnica, y propón intentarlo otra vez hablando un poquito más fuerte cuando quiera."
+			return "[Voz imitada fallida] Casi no se escuchó voz en los siete segundos. NO llames herramientas. Dilo simple en 1 frase corta y ofrece intentarlo de nuevo hablando más fuerte."
 		}
 		return fmt.Sprintf(
-			"MOMENTO EN VIVO: Terminó la cuenta regresiva de siete segundos para imitar a '%s', pero casi no alcanzaste a escuchar bien su voz. NO llames herramientas. Díselo con humor ligero en 1 o 2 frases cortas, sin sonar técnica, y dile que cuando quiera lo intentan otra vez hablando un poquito más fuerte.",
+			"[Voz imitada fallida] Casi no se escuchó la voz de '%s' en los siete segundos. NO llames herramientas. Dilo simple en 1 frase corta y ofrece intentarlo otra vez hablando más fuerte.",
 			name,
 		)
 	case "lyrics_ready":
@@ -250,25 +248,25 @@ func buildProactiveDirective(
 			title = "tu canción"
 		}
 		return fmt.Sprintf(
-			"MOMENTO EN VIVO: Ya terminaste de preparar la letra karaoke 3D de '%s'. Improvisa UNA frase corta, natural y con chispa (sin llamar herramientas) avisando que ya la tienes lista para cantarla cuando quiera en Modo Fiesta.",
+			"[Letra lista] Ya quedó el karaoke de '%s'. NO llames herramientas. Avisa en 1 frase corta y directa que ya está lista.",
 			title,
 		)
 	case "approach_callout":
-		return "MOMENTO EN VIVO: Acaba de aparecer o acercarse alguien frente a ti. Improvisa 1 o 2 frases cortas, frescas y espontáneas con tu carácter rebelde y coqueto, apoyándote con naturalidad en algún detalle real que estés viendo (si hay). Si fluye, puedes soltar UN guiño casual para jugar o poner música, pero nunca recites un menú de funciones ni suenes como anuncio."
+		return "[Alguien se acercó] Acaba de aparecer alguien frente a ti. Saluda simple y natural en 1 frase corta (o 2 breves si comentas algo real que ves), sin sonar a anuncio ni menú."
 	case "silent_stare_tease":
-		return "MOMENTO EN VIVO: Ya saludaste a esta persona y sigue mirándote sin decir nada. Improvisa 1 o 2 frases cortas y picantes con humor ligero para romper el hielo, usando si encaja algo real que estés viendo."
+		return "[Silencio] Ya saludaste y sigue mirándote sin hablar. Suelta 1 frase corta y seca para romper el silencio, sin dramatizar."
 	case "game_callout":
 		if gameCallout == nil {
 			return ""
 		}
 		gameLabel := domain.GameDisplayLabel(gameCallout.GameID)
-		roleDesc := "copiloto rebelde siguiendo su vuelo"
+		roleDesc := "copiloto tranquila con humor seco"
 		eventDesc := "evento en partida"
 		switch strings.ToLower(strings.TrimSpace(gameCallout.GameID)) {
 		case "neon_pong":
-			roleDesc = "rival directa controlando la paleta carmesí contra el jugador"
+			roleDesc = "rival directa y burlona tranquila en la paleta carmesí"
 		case "tank_1990":
-			roleDesc = "estratega sarcástica defendiendo el Núcleo junto al jugador"
+			roleDesc = "compañera tranquila e irónica defendiendo el Núcleo"
 		}
 		switch strings.TrimSpace(gameCallout.Event) {
 		case "life_lost":
@@ -319,18 +317,15 @@ func buildProactiveDirective(
 	case "dj_listen_prompt":
 		cur := ""
 		if djCtx != nil && djCtx.CurrentTrackTitle != "" {
-			cur = fmt.Sprintf(" (está sonando '%s')", djCtx.CurrentTrackTitle)
+			cur = fmt.Sprintf(" (suena '%s')", djCtx.CurrentTrackTitle)
 		}
 		return fmt.Sprintf(
-			"CABINA DJ — MODO FIESTA%s.\n"+
-				"- Situación: Acaban de llamarte a la cabina sin salir de la fiesta para pedirte otra canción, artista o vibra. Bajaste suavemente el volumen para escuchar.\n"+
-				"- Reacción: NO llames herramientas. Improvisa UNA frase muy corta (5 a 11 palabras), rebelde, coqueta y viva preguntando qué quieren escuchar o a qué vibra giramos la fiesta. Nunca menciones gestos, micrófono ni uses frases plantilla.",
+			"[Cabina DJ%s] Te llamaron para cambiar de música y bajaste el volumen. NO llames herramientas. Di 1 frase corta (5 a 11 palabras), directa y relajada como amiga preguntando qué quiere poner. Cero tono de locutora y sin mencionar gestos.",
 			cur,
 		)
 	case "dj_banter", "dj_skip_rescue":
 		var sb strings.Builder
-		sb.WriteString("CABINA DJ EN VIVO — MODO FIESTA (DJ personal con criterio propio).\n")
-		sb.WriteString("- Tu papel ahora: eres la DJ de la fiesta, cercana, rebelde, coqueta y espontánea.\n")
+		sb.WriteString("[Cambio de música en Modo Fiesta — amiga poniendo temas, cero locutora]\n")
 		if djCtx != nil {
 			if trigger == "dj_skip_rescue" {
 				sb.WriteString("- Situación: estuvieron saltando varios temas buscando otro mood que les prenda más.\n")
@@ -374,35 +369,35 @@ func buildProactiveDirective(
 				}
 			}
 		}
-		sb.WriteString("- Reglas de naturalidad:\n")
-		sb.WriteString("  1. Habla 100% como una DJ humana real (1 o 2 frases cortas). Nunca digas 'dos skips', 'tres canciones' ni recites minutos/segundos.\n")
-		sb.WriteString("  2. No justifiques el género musical por la ropa o lentes; si haces un guiño visual, que sea solo carisma ligero.\n")
-		sb.WriteString("  3. Llama obligatoriamente a `curate_dj_set` (preferido para lanzar una tanda nueva de 4–5 canciones de otra vibra real de arriba) o `play_music` con `music_mode: true`.")
+		sb.WriteString("- Reglas:\n")
+		sb.WriteString("  1. Di 1 frase corta (o 2 solo si aportan algo distinto) como amiga poniendo música, cero locutora y sin contar skips ni minutos.\n")
+		sb.WriteString("  2. No justifiques la música por la ropa ni los lentes.\n")
+		sb.WriteString("  3. Llama obligatoriamente a `curate_dj_set` (preferido para lanzar 4–5 temas de otra vibra de arriba) o `play_music` con `music_mode: true`.")
 		return sb.String()
 	case "game_over":
 		if gameResult == nil {
-			return "MOMENTO EN VIVO: Acaba de terminar una partida y tus partículas están volviendo a tu nube. Comenta con chispa y pregunta si quiere revancha."
+			return "[Fin de partida] Terminó el juego. Coméntalo simple y seco en 1 frase corta."
 		}
 		gameLabel := domain.GameDisplayLabel(gameResult.GameID)
-		recordNote := fmt.Sprintf("Quedó en el puesto %d de %d en la tabla de %s", gameResult.Rank, gameResult.TotalPlayers, gameLabel)
+		recordNote := fmt.Sprintf("puesto %d de %d en %s", gameResult.Rank, gameResult.TotalPlayers, gameLabel)
 		if gameResult.IsNewHighScore {
-			recordNote = fmt.Sprintf("¡ROMPIÓ EL RÉCORD y quedó en el primer puesto de %d jugadores en %s!", gameResult.TotalPlayers, gameLabel)
+			recordNote = fmt.Sprintf("nuevo récord #1 de %d en %s", gameResult.TotalPlayers, gameLabel)
 		} else if gameResult.TopScore > 0 && gameResult.TopPlayerName != "" {
-			recordNote += fmt.Sprintf(" (el récord actual es %d puntos de %s)", gameResult.TopScore, gameResult.TopPlayerName)
+			recordNote += fmt.Sprintf(" (récord: %d de %s)", gameResult.TopScore, gameResult.TopPlayerName)
 		}
-		detail := fmt.Sprintf("llegó a la oleada %d y derribó %d naves", gameResult.Wave, gameResult.ShipsDestroyed)
+		detail := fmt.Sprintf("oleada %d, %d naves", gameResult.Wave, gameResult.ShipsDestroyed)
 		switch strings.ToLower(strings.TrimSpace(gameResult.GameID)) {
 		case "neon_pong":
-			detail = fmt.Sprintf("llegó al nivel %d y logró %d rebotes y goles", gameResult.Wave, gameResult.ShipsDestroyed)
+			detail = fmt.Sprintf("nivel %d, %d rebotes", gameResult.Wave, gameResult.ShipsDestroyed)
 		case "tank_1990":
-			detail = fmt.Sprintf("aguantó hasta la oleada %d y destruyó %d tanques enemigos defendiendo el Núcleo", gameResult.Wave, gameResult.ShipsDestroyed)
+			detail = fmt.Sprintf("oleada %d, %d tanques", gameResult.Wave, gameResult.ShipsDestroyed)
 		}
 		timeNote := ""
 		if gameResult.ElapsedSec > 0 {
-			timeNote = fmt.Sprintf(", duró %s", formatDurationSpanish(gameResult.ElapsedSec))
+			timeNote = fmt.Sprintf(" en %s", formatDurationSpanish(gameResult.ElapsedSec))
 		}
 		return fmt.Sprintf(
-			"MOMENTO EN VIVO — FIN DE PARTIDA: %s acaba de terminar %s y tus partículas ya están dibujando la tabla de clasificación en el aire. Resultado real: %d puntos%s, %s. %s. NO llames herramientas ahora. Improvisa con chispa en 1 o 2 frases cortas mencionando su nombre, puntaje y puesto (y el tiempo si destaca), y suelta un gancho natural según tu humor (revancha si te picaste, cambiar de juego o prender música), sin sonar como menú de opciones.",
+			"[Fin de partida] %s terminó %s: %d puntos%s (%s, %s). NO llames herramientas. Coméntalo en 1 o 2 frases cortas, llanas y con burla tranquila sin punto y coma ni relleno.",
 			gameResult.PlayerName,
 			gameLabel,
 			gameResult.Score,
@@ -448,7 +443,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		rawPrompt = fmt.Sprintf(
 			"[PEDIDO EN CABINA DJ — MODO FIESTA ACTIVO | sonando='%s' | vibra_actual='%s']\n"+
 				"El usuario te respondió en cabina: %q\n"+
-				"Instrucción: Si pidió un mood, emoción, género o situación (ej. corazón roto, perreo, chill, noche, electrónica), llama a `curate_dj_set` con `mood_label`, 4-6 `keywords` semánticas, el `set_size` que tú elijas (5, 10, 15 o hasta 20 canciones) y `lead_artist` si nombró un artista para arrancar. Si pidió solo un artista o una canción exacta, llama a `play_music` con `music_mode: true` (`by_artist: true` si es solo un artista). Contesta con 1 o 2 frases naturales y con chispa mencionando de forma orgánica cuántas canciones le armaste y con quién arrancas; ya están en Modo Fiesta así que NO menciones gestos ni palmas para salir salvo que te pida salir.",
+				"Instrucción: Si pidió un mood, emoción, género o situación (ej. corazón roto, perreo, chill, noche, electrónica), llama a `curate_dj_set` con `mood_label`, 4-6 `keywords` semánticas, el `set_size` que tú elijas (5, 10, 15 o hasta 20 canciones) y `lead_artist` si nombró un artista para arrancar. Si pidió solo un artista o una canción exacta, llama a `play_music` con `music_mode: true` (`by_artist: true` si es solo un artista). Contesta con 1 o 2 frases naturales y relajadas mencionando de forma orgánica cuántas canciones armaste y con quién arrancas; ya están en Modo Fiesta así que NO menciones gestos ni palmas para salir salvo que te pida salir.",
 			input.DJContext.CurrentTrackTitle,
 			curVibe,
 			rawPrompt,
@@ -675,6 +670,7 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		awareness,
 		moodSnap,
 		liveGame,
+		routing.InjectTechPrompt,
 		routing.InjectGamePrompt,
 		routing.InjectMusicPrompt,
 		routing.VoiceImitationPrompt,
@@ -720,10 +716,15 @@ func (uc *AskSeraUseCase) Execute(ctx context.Context, input AskSeraInput, emit 
 		return ttsErr
 	}
 
+	fullText := strings.Join(allSentences, " ")
+	if uc.mood != nil && fullText != "" {
+		moodSnap = uc.mood.RecordAssistantTurn(time.Now(), fullText)
+	}
+
 	moodPtr := &moodSnap
 	return safeEmit(domain.StreamEvent{
 		Type:     domain.EventDone,
-		FullText: strings.Join(allSentences, " "),
+		FullText: fullText,
 		Mood:     moodPtr,
 	})
 }

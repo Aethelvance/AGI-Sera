@@ -20,6 +20,7 @@ export type CameraPermissionStatus = 'idle' | 'requesting' | 'active' | 'denied'
 
 interface VisionStoreState {
   isPreviewOpen: boolean
+  hudExpanded: boolean
   showOverlay: boolean
   gesturesEnabled: boolean
   gesturesReady: boolean
@@ -29,11 +30,13 @@ interface VisionStoreState {
   cameraStatus: CameraPermissionStatus
   cameraError: string | null
   workerConnected: boolean
+  lastFrameLatencyMs: number
   mediaStream: MediaStream | null
   perception: VisualPerceptionState
   /** Decoupled trigger so both voice commands and keyboard shortcut toggle the PiP cleanly. */
   togglePreview: () => Promise<void>
   setPreviewOpen: (open: boolean) => Promise<void>
+  toggleHudExpanded: () => void
   requestCamera: () => Promise<void>
   stopCamera: () => void
   toggleOverlay: () => void
@@ -47,6 +50,7 @@ interface VisionStoreState {
 
 export const useVisionStore = create<VisionStoreState>((set, get) => ({
   isPreviewOpen: false,
+  hudExpanded: false,
   showOverlay: true,
   gesturesEnabled: true,
   gesturesReady: false,
@@ -56,6 +60,7 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
   cameraStatus: 'idle',
   cameraError: null,
   workerConnected: false,
+  lastFrameLatencyMs: 0,
   mediaStream: null,
   perception: INITIAL_VISUAL_PERCEPTION,
 
@@ -150,6 +155,7 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
       cameraStatus: 'idle',
       cameraError: null,
       workerConnected: false,
+      lastFrameLatencyMs: 0,
       isPreviewOpen: false,
       activeGesture: 'none',
       proactiveStage: 'waiting_entry',
@@ -172,6 +178,10 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
     } else {
       set({ isPreviewOpen: false })
     }
+  },
+
+  toggleHudExpanded: () => {
+    set((state) => ({ hudExpanded: !state.hudExpanded }))
   },
 
   toggleOverlay: () => {
@@ -212,8 +222,10 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
   },
 
   submitFrame: async (jpegBlob, signal) => {
+    const startedMs = performance.now()
     try {
       const next = await analyzeVisionUseCase.execute(jpegBlob, signal)
+      const frameLatencyMs = Math.round(performance.now() - startedMs)
       const nowMs = Date.now()
       const avatar = useAvatarStore.getState()
       const voice = useVoiceStore.getState()
@@ -245,6 +257,7 @@ export const useVisionStore = create<VisionStoreState>((set, get) => ({
       set({
         perception: next,
         workerConnected: true,
+        lastFrameLatencyMs: frameLatencyMs,
         proactiveStage: proactiveEngine.getStage(),
       })
 

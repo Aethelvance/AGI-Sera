@@ -11,6 +11,7 @@ import type {
   DualPinchSnapshot,
   PinchAnchor,
   TankControlSnapshot,
+  TrackedHandVisual,
   TwoPalmsUpSnapshot,
 } from '../../domain/HandGesture'
 
@@ -36,6 +37,7 @@ let latestTwoPalmsUp: TwoPalmsUpSnapshot = IDLE_TWO_PALMS_UP
 let latestDjGesture: DjCrossfadeGesture = 'none'
 let latestDjBoothCall = false
 let latestFacialExpression: FacialExpressionSnapshot = NEUTRAL_FACIAL_EXPRESSION
+let latestTrackedHands: readonly TrackedHandVisual[] = []
 
 /**
  * Lock-free 60 FPS accumulator decoupling local MediaPipe hand gestures
@@ -152,6 +154,14 @@ export function readFacialExpressionState(): FacialExpressionSnapshot {
   return latestFacialExpression
 }
 
+export function publishTrackedHandsVisual(hands: readonly TrackedHandVisual[]): void {
+  latestTrackedHands = hands
+}
+
+export function readTrackedHandsVisual(): readonly TrackedHandVisual[] {
+  return latestTrackedHands
+}
+
 export function resetDualPinchState(): void {
   latestDualPinch = IDLE_DUAL_PINCH
   latestPrimaryHand = IDLE_PINCH_ANCHOR
@@ -160,4 +170,5 @@ export function resetDualPinchState(): void {
   latestDjGesture = 'none'
   latestDjBoothCall = false
   latestFacialExpression = NEUTRAL_FACIAL_EXPRESSION
+  latestTrackedHands = []
 }

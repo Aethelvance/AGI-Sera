@@ -90,11 +90,11 @@ func (e EnvironmentAwareness) FormatPromptBlock() string {
 	period := e.DayPeriod()
 
 	var b strings.Builder
-	b.WriteString("[Fecha, hora y clima real ahora]\n")
-	fmt.Fprintf(&b, "- Ubicación: %s (hora oficial %s).\n", city, tz)
 	fmt.Fprintf(
 		&b,
-		"- Fecha y hora exacta: %s %d de %s de %d, %s (%s).\n",
+		"[Ahora] %s (%s) | %s %d de %s de %d, %s (%s).\n",
+		city,
+		tz,
 		weekday,
 		e.Now.Day(),
 		month,
@@ -112,8 +112,7 @@ func (e EnvironmentAwareness) FormatPromptBlock() string {
 		}
 		fmt.Fprintf(
 			&b,
-			"- Clima actual en %s: %d °C (sensación %d °C), %s, humedad %d%%, viento %d km/h.\n",
-			city,
+			"- Clima: %d °C (sensación %d °C), %s, humedad %d%%, viento %d km/h.\n",
 			temp,
 			feels,
 			cond,
@@ -121,6 +120,6 @@ func (e EnvironmentAwareness) FormatPromptBlock() string {
 			wind,
 		)
 	}
-	b.WriteString("- Usa estos datos reales con naturalidad cuando venga al caso o te pregunten la hora o el clima; nunca los recites todos de golpe como noticiero.")
+	b.WriteString("- Úsalo solo si viene al caso, sin sonar a noticiero.")
 	return b.String()
 }

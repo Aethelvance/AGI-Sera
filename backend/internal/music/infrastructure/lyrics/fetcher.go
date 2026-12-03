@@ -37,9 +37,9 @@ var (
 	geniusEmbedRe       = regexp.MustCompile(`(?i)\d*embed\s*$`)
 	geniusBrRe          = regexp.MustCompile(`(?i)<br\s*/?>`)
 	htmlTagRe           = regexp.MustCompile(`<[^>]+>`)
-	ytBracketNoiseRe    = regexp.MustCompile(`(?i)\s*[\(\[\{][^)\]}]*(?:official|video|audio|lyric|letra|nightcore|amv|slowed|reverb|sped\s*up|hd|4k|sub\s*espa|espanol|español|version|remix|ft\.?|feat\.?)[^)\]}]*[\)\]\}]`)
+	ytBracketNoiseRe    = regexp.MustCompile(`(?i)\s*[\(\[\{][^)\]}]*(?:official|oficial|video|audio|lyric|letra|subtitul|subt[íi]tul|traducid|subs?\b|karaoke|en\s*vivo|live|hq|mv|nightcore|amv|slowed|reverb|sped\s*up|hd|4k|sub\s*espa|espanol|español|version|versión|remix|ft\.?|feat\.?)[^)\]}]*[\)\]\}]`)
 	ytPrefixNoiseRe     = regexp.MustCompile(`(?i)^\s*(?:nightcore|amv|slowed|sped\s*up)\s*[-:|~]+\s*`)
-	ytSuffixNoiseRe     = regexp.MustCompile(`(?i)\s*[-:|~]+\s*(?:nightcore|amv|official\s*(?:music\s*)?(?:video|audio)|lyrics?|letra|sub\s*español|sub\s*espanol|slowed(?:\s*\+\s*reverb)?).*$`)
+	ytSuffixNoiseRe     = regexp.MustCompile(`(?i)\s*[-:|~]+\s*(?:nightcore|amv|official\s*(?:music\s*)?(?:video|audio)|lyrics?|con\s*letra|letra|subtitulad[oa]|sub\s*español|sub\s*espanol|slowed(?:\s*\+\s*reverb)?).*$`)
 )
 
 // MultiSourceLyricsProvider queries LRCLIB, NetEase, Kugou, and Genius concurrently,
@@ -272,6 +272,9 @@ func splitCleanMetadata(rawTitle, rawArtist string) (string, string) {
 			title = right
 		}
 	}
+	if stripped := StripYouTubeTitleNoise(title); stripped != "" {
+		title = stripped
+	}
 	return title, artist
 }
 
@@ -320,6 +323,24 @@ func lyricsResultText(r providerResult) string {
 		return joinSyncedLinesAsPlain(r.synced)
 	}
 	return ""
+}
+
+// isPlausibleLyricsLengthForDuration rejects giant mismatched cyphers or compilations
+// whose character count exceeds what can physically be sung inside durationSec (and would
+// overflow MMS-FA CTC targets > log_probs length).
+func isPlausibleLyricsLengthForDuration(plain string, durationSec int) bool {
+	charCount := len([]rune(strings.TrimSpace(plain)))
+	if charCount == 0 {
+		return false
+	}
+	if durationSec <= 0 {
+		return charCount <= 9000
+	}
+	maxChars := durationSec * 32
+	if maxChars < 2400 {
+		maxChars = 2400
+	}
+	return charCount <= maxChars
 }
 
 func lyricsJaccard(textA, textB string) float64 {
@@ -677,11 +698,21 @@ func (p *MultiSourceLyricsProvider) rescueWebLyricsViaAudio(
 		if len(strings.Split(strings.TrimSpace(txt), "\n")) < 4 {
 			return
 		}
+		if !isPlausibleLyricsLengthForDuration(txt, durationSec) {
+			return
+		}
 		matched, recall := ScoreLyricsAudioMatch(txt, audioSample)
 		if !((matched >= 3 && recall >= 0.24) || (matched >= 5 && recall >= 0.20)) {
 			return
 		}
+		// Guard against long multi-artist songs accidentally matching 3-4 common words
+		if len(txt) > 3200 && matched < 6 {
+			return
+		}
 		rank := recall*100.0 + float64(matched)*6.0
+		if scoreLyricCandidate(titleQuery, "", 0, candTitle, candArtist, 0, false) >= 55 {
+			rank += 16.0
+		}
 		if res.synced != nil && len(res.synced.Lines) >= 6 {
 			rank += 14.0
 		}

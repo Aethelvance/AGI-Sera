@@ -15,7 +15,7 @@ type GameRouteInput struct {
 }
 
 // GameRouteVerdict carries calibrated probabilities from JEV (or deterministic fallback)
-// so code—not the LLM—gates game, music, camera, and voice-imitation tools.
+// so code—not the LLM—gates game, music, camera, voice-imitation, and tech self-knowledge contexts.
 type GameRouteVerdict struct {
 	IsGameRelated           float64
 	WantsToStartGame        float64
@@ -28,6 +28,7 @@ type GameRouteVerdict struct {
 	WantsVoiceImitation     float64
 	HasImitationName        float64
 	WantsVoiceReset         float64
+	AsksTechKnowledge       float64
 	Source                  string // "jev" | "fallback:<reason>"
 	Model                   string
 	LatencyMs               int64
